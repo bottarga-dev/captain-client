@@ -1,5 +1,6 @@
 //! Starts Claude Code on one issue and reads what it reports.
 
+use crate::usage::Window;
 use crate::{Result, now};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -57,6 +58,14 @@ impl Stopper {
     }
 }
 
+/// What a run tells while it goes on.
+pub enum Heard {
+    /// A few words about what the agent is doing.
+    Doing(String),
+    /// How much of the subscription's limit is used.
+    Limits(Vec<Window>),
+}
+
 /// What the lines of one run add up to.
 #[derive(Default)]
 struct Story {
@@ -67,6 +76,8 @@ struct Story {
     category: String,
     limit_until: Option<i64>,
     limited: bool,
+    /// How much of the subscription's limit is used, as last reported and not passed on yet.
+    windows: Vec<Window>,
 }
 
 impl Story {
@@ -94,6 +105,7 @@ impl Story {
                 let info = &line["rate_limit_info"];
                 self.limited = info["status"] == "rejected";
                 self.limit_until = info["resetsAt"].as_i64().map(|s| s * 1000);
+                self.windows = crate::usage::windows(info);
                 None
             }
             "result" => {
@@ -154,7 +166,7 @@ pub fn find() -> String {
 }
 
 /// Runs one turn of the conversation and waits for it to end.
-pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Result<Ended> {
+pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Heard)) -> Result<Ended> {
     let connection = job.run_folder.join("captain-mcp.json");
     crate::store::write(
         &connection,
@@ -215,7 +227,10 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
                     let _ = log.write_all(&line).and_then(|_| log.write_all(b"\n"));
                 }
                 if let Some(words) = serde_json::from_slice(&line).ok().and_then(|line| story.hear(&line)) {
-                    progress(words);
+                    progress(Heard::Doing(words));
+                }
+                if !story.windows.is_empty() {
+                    progress(Heard::Limits(std::mem::take(&mut story.windows)));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -302,6 +317,14 @@ mod tests {
         let warning = json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed_warning", "resetsAt": reset } });
         let fine = json!({ "type": "result", "is_error": false, "result": "ok" });
         assert_eq!(story(&[warning, fine], true), Ended::Finished("ok".into()));
+    }
+
+    #[test]
+    fn a_run_passes_on_how_much_of_the_limit_is_used() {
+        let mut story = Story::default();
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "resetsAt": 1_798_790_400, "rateLimitType": "seven_day", "unifiedWindows": { "seven_day": { "utilization": 0.86, "resetsAt": 1_798_790_400, "status": "allowed" } } } }));
+        assert_eq!(story.windows, vec![Window { name: "seven_day".into(), share: 0.86, resets_at: 1_798_790_400_000 }]);
+        assert!(!story.limited);
     }
 
     #[test]

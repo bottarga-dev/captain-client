@@ -11,6 +11,7 @@ const HELP: &str = "captain runs your agents on this computer.
   captain connect                  Connect to a team: shows a code to confirm on the website, from any device
   captain connect <address>        The same by hand. Paste the token from the Machines page
   captain folder <folder>          Choose the folder agents work in. Without it they use Captain in your home folder
+  captain hold <percent>           Start no new work once this share of the Claude subscription's limit is used. 85 unless you choose
   captain repo add <folder>        Optional: use a repo you already have here, in place of fetching it
   captain repo remove <owner/name>
   captain run                      Start working. Ctrl+C stops, and the next start continues
@@ -24,6 +25,7 @@ fn main() {
         ["connect"] => sign_in(),
         ["connect", address] => connect(address),
         ["folder", folder] => Home::open().and_then(|home| setup::set_folder(&home, Path::new(folder))).map(|folder| println!("Agents now work in {}. Repos are fetched into it when an issue needs them.", folder.display())),
+        ["hold", percent] => percent.trim_end_matches('%').parse().map_err(|_| "Give a number, such as: captain hold 85".to_string()).and_then(|percent| setup::set_hold_at(&Home::open()?, percent)).map(|percent| println!("New work now waits once {percent}% of the subscription's limit is used. Running agents go on.")),
         ["repo", "add", folder] => add_repo(folder, None),
         ["repo", "add", folder, "--name", name] => add_repo(folder, Some(name)),
         ["repo", "remove", name] => remove_repo(name),
@@ -111,6 +113,9 @@ fn describe(status: &Status) -> Vec<String> {
         lines.push(format!("Claude used {} tokens in the last five hours, {} this week", usage::short(status.usage.five_hours), usage::short(status.usage.week)));
     }
     lines.extend(status.problem.iter().cloned());
+    if let Some(hold) = &status.holding {
+        lines.push(format!("{}. {}. New work starts in {}", engine::HOLDING, summary::used(hold), summary::minutes(hold.until, now())));
+    }
     if !status.kept.is_empty() {
         lines.push(format!("Copies with work that is not on GitHub, yours to check and delete:\n  {}", status.kept.join("\n  ")));
     }

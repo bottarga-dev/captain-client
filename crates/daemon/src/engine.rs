@@ -1,9 +1,9 @@
 //! The loop that keeps the workers busy. One thread decides everything, runs report back to it.
 
 use crate::api::{Client, Fault};
-use crate::claude::{self, Ended, Job, Stopper};
+use crate::claude::{self, Ended, Heard, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
-use crate::usage::{self, Usage};
+use crate::usage::{self, Hold, Usage, Window};
 use crate::{Result, git, merge, now, release, repos, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +16,8 @@ const MINUTE: i64 = 60_000;
 const SYNC_EVERY: Duration = Duration::from_secs(30);
 /// Many issues can become ready at once. Waiting a moment answers them with one round of requests.
 const SETTLE: Duration = Duration::from_millis(500);
+/// What the app and the Machines page say while new work waits for the limit to start again.
+pub const HOLDING: &str = "Holding new work, near the limit";
 
 /// What the menu bar app and `captain status` show.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -33,6 +35,12 @@ pub struct Status {
     /// Tokens the Claude subscription used lately, on this computer, in and outside Captain.
     #[serde(default)]
     pub usage: Usage,
+    /// How much of the subscription's limit is used, as Claude Code last reported it. Empty until a run has reported.
+    #[serde(default)]
+    pub limits: Vec<Window>,
+    /// New work waits, because a window of the limit is nearly used up. Running agents go on.
+    #[serde(default)]
+    pub holding: Option<Hold>,
     pub at: i64,
 }
 
@@ -65,6 +73,8 @@ pub enum Notice {
     Failed { issue: String, title: String, why: String },
     HandedOver { issue: String, title: String },
     LimitReached { until: i64 },
+    /// New work waits so that running agents can finish before the limit.
+    NearLimit(Hold),
     Problem(String),
 }
 
@@ -72,6 +82,8 @@ pub enum Event {
     /// There may be work in this team.
     Wake(String),
     Doing { session: String, words: String },
+    /// A run reported how much of the subscription's limit is used.
+    Limits(Vec<Window>),
     Ended { session: String, how: Ended },
     Merged { team: String, issue: String, outcome: merge::Outcome },
     Released { team: String, work: Value, outcome: std::result::Result<(), String> },
@@ -144,6 +156,10 @@ struct Engine {
     usage: usage::Reader,
     /// When the logs were last read, and what they held.
     used: (i64, Usage),
+    /// The windows of the subscription's limit, as runs last reported them.
+    windows: Vec<Window>,
+    /// The person was told that new work waits. Said once for each time it starts to wait.
+    held: bool,
 }
 
 /// A running engine. Send it events to steer it.
@@ -194,6 +210,8 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         limit: Duration::from_secs(minutes * 60),
         usage: usage::Reader::default(),
         used: (0, Usage::default()),
+        windows: vec![],
+        held: false,
     };
     let thread = std::thread::spawn(move || {
         engine.work(&inbox);
@@ -278,6 +296,13 @@ impl Engine {
                     active.doing = words;
                 }
             }
+            Event::Limits(windows) => {
+                for window in windows {
+                    self.windows.retain(|w| w.name != window.name);
+                    self.windows.push(window);
+                }
+                self.windows.sort_by(|a, b| a.name.cmp(&b.name));
+            }
             Event::Ended { session, how } => self.ended(&session, how),
             Event::Merged { team, issue, outcome } => {
                 if let Some(t) = self.teams.iter().find(|t| t.connection.team() == team) {
@@ -308,6 +333,8 @@ impl Engine {
                 }
             }
             Event::Retry => {
+                // What is known of the limit is forgotten, so work starts. The next run reports the share again.
+                self.windows.clear();
                 self.paused_until = None;
                 self.problem = None;
                 self.all_due();
@@ -344,6 +371,13 @@ impl Engine {
             self.paused_until = None;
             self.problem = None;
         }
+        self.windows.retain(|w| w.resets_at > now());
+        let hold = self.hold();
+        // Not said when the limit itself was just reached: that has its own notification.
+        if let Some(hold) = hold.clone().filter(|_| !self.held && self.paused_until.is_none()) {
+            self.watcher.notice(Notice::NearLimit(hold));
+        }
+        self.held = hold.is_some();
         for i in 0..self.teams.len() {
             if self.teams[i].removed || self.teams[i].due > Instant::now() {
                 continue;
@@ -356,14 +390,15 @@ impl Engine {
 
     fn report(&self, team: &Team, stopping: bool) -> Value {
         let id = team.connection.team();
+        let hold = self.hold();
         json!({
             "tool": "Claude Code", "stopping": stopping,
             // This computer fetches repos itself, so it can work on every repo of the team that GitHub lets it read.
             "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
             "sessions": self.runs.iter().filter(|r| r.team == id).map(|r| &r.session).collect::<Vec<_>>(),
-            "problem": if self.paused { Some("Paused at the computer".to_string()) } else { self.problem.clone().or_else(|| self.refused()) },
-            "paused_until": self.paused_until,
+            "problem": if self.paused { Some("Paused at the computer".to_string()) } else { self.problem.clone().or_else(|| hold.as_ref().map(|_| HOLDING.to_string())).or_else(|| self.refused()) },
+            "paused_until": self.paused_until.or(hold.map(|h| h.until)),
         })
     }
 
@@ -425,7 +460,7 @@ impl Engine {
                 self.resume.push(run.session.clone());
             }
         }
-        if !self.paused && self.paused_until.is_none() {
+        if !self.paused && self.paused_until.is_none() && self.hold().is_none() {
             if answer["captain_run"].is_object() {
                 self.order_column(i, &answer["captain_run"]);
             }
@@ -455,7 +490,12 @@ impl Engine {
     fn free(&self) -> bool {
         // All teams share the workers of this computer.
         let workers = self.teams.iter().filter(|t| !t.removed).map(|t| t.workers).max().unwrap_or(0);
-        !self.paused && self.paused_until.is_none() && self.active.len() < workers
+        !self.paused && self.paused_until.is_none() && self.hold().is_none() && self.active.len() < workers
+    }
+
+    /// Set while a window of the subscription's limit is used up to the chosen share. Nothing new starts then, and running agents go on.
+    fn hold(&self) -> Option<Hold> {
+        usage::hold(&self.windows, self.config.hold_at(), now())
     }
 
     /// Starts work until every worker is busy: first conversations that can go on, then new issues.
@@ -674,8 +714,11 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
-            let how = claude::run(&job, &stopper, |words| {
-                let _ = events.send(Event::Doing { session: id.clone(), words });
+            let how = claude::run(&job, &stopper, |heard| {
+                let _ = events.send(match heard {
+                    Heard::Doing(words) => Event::Doing { session: id.clone(), words },
+                    Heard::Limits(windows) => Event::Limits(windows),
+                });
             });
             let _ = events.send(Event::Ended { session: id, how: how.unwrap_or_else(Ended::Account) });
         });
@@ -788,8 +831,11 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
-            let how = claude::run(&job, &stopper, |words| {
-                let _ = events.send(Event::Doing { session: run.session.clone(), words });
+            let how = claude::run(&job, &stopper, |heard| {
+                let _ = events.send(match heard {
+                    Heard::Doing(words) => Event::Doing { session: run.session.clone(), words },
+                    Heard::Limits(windows) => Event::Limits(windows),
+                });
             });
             // Not starting at all is about this computer, not about the issue.
             let how = how.unwrap_or_else(Ended::Account);
@@ -938,6 +984,8 @@ impl Engine {
             problem: self.problem.clone(),
             kept: self.kept.clone(),
             usage: self.used.1,
+            limits: self.windows.clone(),
+            holding: self.hold(),
             at: self.shown.at,
         };
         if status != self.shown || now() - self.shown.at > 25_000 {

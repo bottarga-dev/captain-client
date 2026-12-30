@@ -1,6 +1,7 @@
 //! The few words that sum up what this computer is doing, for the menu bar icon and for notifications.
 
 use crate::engine::{Notice, Status};
+use crate::usage::Hold;
 use serde::{Deserialize, Serialize};
 
 /// Which picture the menu bar shows.
@@ -52,6 +53,11 @@ pub fn minutes(until: i64, now: i64) -> String {
     }
 }
 
+/// Why new work waits, such as "The 5-hour limit is 86% used".
+pub fn used(hold: &Hold) -> String {
+    format!("The {} is {}% used", hold.window, hold.percent)
+}
+
 /// The picture and the line under the pointer. What needs a person comes first, because that is what the icon is for.
 pub fn mood(status: &Status, now: i64) -> (Mood, String) {
     let asking = status.waiting.iter().filter(|r| r.asking).count();
@@ -63,6 +69,8 @@ pub fn mood(status: &Status, now: i64) -> (Mood, String) {
         (Mood::Paused, "Paused by you".into())
     } else if let Some(until) = status.paused_until {
         (Mood::Limit, format!("{}. Goes on in {}", status.problem.as_deref().unwrap_or("Waiting"), minutes(until, now)))
+    } else if let Some(hold) = &status.holding {
+        (Mood::Limit, format!("{}. Goes on in {}", crate::engine::HOLDING, minutes(hold.until, now)))
     } else if !status.teams.iter().any(|t| t.online) {
         (Mood::Offline, "Trying to reconnect".into())
     } else if !status.running.is_empty() {
@@ -81,6 +89,7 @@ pub fn words(notice: &Notice, now: i64) -> (Kind, String, String) {
         Notice::Failed { issue, title, why } => (Kind::Failed, format!("{issue} stopped"), format!("{title}. {why}")),
         Notice::HandedOver { issue, title } => (Kind::HandedOver, format!("{issue} is ready for review"), title.clone()),
         Notice::LimitReached { until } => (Kind::Limit, "The subscription limit is reached".into(), format!("Work goes on in {}", minutes(*until, now))),
+        Notice::NearLimit(hold) => (Kind::Limit, crate::engine::HOLDING.into(), format!("{}. Running agents go on, and new work starts in {}", used(hold), minutes(hold.until, now))),
         Notice::Problem(why) => (Kind::Problem, "Captain has a problem".into(), why.clone()),
     }
 }
@@ -108,6 +117,13 @@ mod tests {
         status.paused_until = Some(600_000);
         status.problem = Some("The Claude subscription has reached its limit".into());
         assert_eq!(mood(&status, 0), (Mood::Limit, "The Claude subscription has reached its limit. Goes on in 10 minutes".into()));
+        // Near the limit, new work waits while the running agent goes on. The icon says so.
+        status.paused_until = None;
+        status.problem = None;
+        let hold = Hold { window: "5-hour limit".into(), percent: 86, until: 3 * 3_600_000 };
+        status.holding = Some(hold.clone());
+        assert_eq!(mood(&status, 0), (Mood::Limit, "Holding new work, near the limit. Goes on in 3 hours".into()));
+        assert_eq!(words(&Notice::NearLimit(hold), 0), (Kind::Limit, "Holding new work, near the limit".into(), "The 5-hour limit is 86% used. Running agents go on, and new work starts in 3 hours".into()));
         status.paused = true;
         assert_eq!(mood(&status, 0).0, Mood::Paused);
         // A run that waits for a free worker is not a question.

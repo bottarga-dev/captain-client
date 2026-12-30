@@ -1,6 +1,8 @@
 //! How much the Claude subscription was used lately, counted from Claude Code's own logs.
 //! Claude Code writes every conversation to `~/.claude/projects/<folder>/<conversation>.jsonl`, with the
-//! tokens of each answer. This counts tokens used. It cannot know the plan's limit: only Claude says when that is reached.
+//! tokens of each answer. This counts tokens used. The count cannot know the plan's limit.
+//! The share of the limit that is used comes from Claude Code itself: every run reports it, as a `rate_limit_event`
+//! line with each of the subscription's windows. `hold` decides from those whether new work should wait.
 //! The idea comes from Flokr (github.com/stackedlol/flokr, MIT). No code of it is used here.
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,51 @@ pub struct Usage {
     /// Tokens in and out over the last five hours, without those read back from the cache.
     pub five_hours: u64,
     pub week: u64,
+}
+
+/// One window of the subscription's limit, as Claude Code reported it during a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    /// Claude's name for it, such as `five_hour` or `seven_day`.
+    pub name: String,
+    /// The share that is used, where 1 is all of it.
+    pub share: f64,
+    /// When the window starts again, in milliseconds.
+    pub resets_at: i64,
+}
+
+/// Why no new work starts: a window is nearly used up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hold {
+    /// The window as a person calls it, such as `5-hour limit`.
+    pub window: String,
+    pub percent: u32,
+    /// When that window starts again, and work with it.
+    pub until: i64,
+}
+
+/// The windows in the `rate_limit_info` of one `rate_limit_event` line. Empty when it names no share, as older versions of Claude Code do.
+pub fn windows(info: &Value) -> Vec<Window> {
+    let window = |name: &str, w: &Value| Some(Window { name: name.into(), share: w["utilization"].as_f64()?, resets_at: w["resetsAt"].as_i64()? * 1000 });
+    // Windows that count paid extra use are left out: Captain never uses it, and the plain window is the one that stops work.
+    let each = info["unifiedWindows"].as_object().into_iter().flatten().filter(|(name, _)| !name.contains("overage"));
+    let found: Vec<Window> = each.filter_map(|(name, w)| window(name, w)).collect();
+    if found.is_empty() { info["rateLimitType"].as_str().and_then(|name| window(name, info)).into_iter().collect() } else { found }
+}
+
+/// Whether new work should wait: a window that has not started again is used to `at` percent or more.
+/// With several such windows, the one that starts again last decides. With no window known, nothing is held.
+pub fn hold(windows: &[Window], at: u32, now: i64) -> Option<Hold> {
+    // In whole percent, as a person reads it: 85% shown is 85% held.
+    let percent = |w: &Window| (w.share * 100.0).round() as u32;
+    let near = windows.iter().filter(|w| w.resets_at > now && percent(w) >= at);
+    let w = near.max_by_key(|w| w.resets_at)?;
+    let window = match w.name.as_str() {
+        "five_hour" => "5-hour limit".to_string(),
+        "seven_day" => "weekly limit".to_string(),
+        other => format!("{} limit", other.replace("seven_day_", "weekly ").replace('_', " ")),
+    };
+    Some(Hold { window, percent: percent(w), until: w.resets_at })
 }
 
 /// Remembers how far each log was read, so that a look reads only what was added since the last one.
@@ -127,6 +174,53 @@ mod tests {
         assert_eq!(time("2026-12-30T14:05:09.123Z"), Some(1_798_639_509_000));
         assert_eq!(time("2024-02-29T00:00:00Z"), Some(1_709_164_800_000));
         assert_eq!(time("soon"), None);
+    }
+
+    fn window(name: &str, share: f64, resets_at: i64) -> Window {
+        Window { name: name.into(), share, resets_at }
+    }
+
+    #[test]
+    fn new_work_waits_at_the_threshold_and_above_it() {
+        let now = 1_000_000;
+        let five = |share: f64| [window("five_hour", share, now + HOUR)];
+        // Below, nothing is held.
+        assert_eq!(hold(&five(0.84), 85, now), None);
+        // At it and above it, new work waits until the window starts again.
+        assert_eq!(hold(&five(0.85), 85, now), Some(Hold { window: "5-hour limit".into(), percent: 85, until: now + HOUR }));
+        assert_eq!(hold(&five(0.97), 85, now).map(|h| h.percent), Some(97));
+        // The threshold is a setting.
+        assert_eq!(hold(&five(0.84), 80, now).map(|h| h.percent), Some(84));
+        assert_eq!(hold(&five(0.9), 95, now), None);
+        // Once the window has started again, what was known about it is old.
+        assert_eq!(hold(&five(0.97), 85, now + HOUR), None);
+    }
+
+    #[test]
+    fn an_unknown_limit_holds_nothing() {
+        assert_eq!(hold(&[], 85, 0), None);
+        // A line without a share, as older versions of Claude Code write it, tells nothing.
+        assert_eq!(windows(&serde_json::json!({ "status": "allowed", "resetsAt": 1_798_790_400 })), vec![]);
+        assert_eq!(windows(&serde_json::json!({ "status": "rejected" })), vec![]);
+    }
+
+    #[test]
+    fn the_window_that_starts_again_last_decides() {
+        let now = 1_000_000;
+        let both = [window("five_hour", 0.9, now + HOUR), window("seven_day", 0.88, now + 30 * HOUR), window("seven_day_opus", 0.2, now + 90 * HOUR)];
+        assert_eq!(hold(&both, 85, now), Some(Hold { window: "weekly limit".into(), percent: 88, until: now + 30 * HOUR }));
+        assert_eq!(hold(&[window("seven_day_opus", 0.9, now + HOUR)], 85, now).map(|h| h.window), Some("weekly opus limit".into()));
+    }
+
+    #[test]
+    fn the_share_is_read_as_claude_code_reports_it() {
+        // As Claude Code 2.1.358 writes it in every run.
+        let info = serde_json::json!({ "status": "allowed", "resetsAt": 1_798_790_400, "rateLimitType": "seven_day", "overageStatus": "rejected", "isUsingOverage": false,
+            "unifiedWindows": { "five_hour": { "utilization": 0.31, "resetsAt": 1_798_660_000, "status": "allowed" }, "seven_day": { "utilization": 0.57, "resetsAt": 1_798_790_400, "status": "allowed" }, "seven_day_overage_included": { "utilization": 0.64, "resetsAt": 1_798_790_400, "status": "allowed" } } });
+        assert_eq!(windows(&info), vec![window("five_hour", 0.31, 1_798_660_000_000), window("seven_day", 0.57, 1_798_790_400_000)]);
+        // As the Agent SDK describes it: one window, named beside its share.
+        let one = serde_json::json!({ "status": "allowed_warning", "resetsAt": 1_798_660_000, "rateLimitType": "five_hour", "utilization": 0.91 });
+        assert_eq!(windows(&one), vec![window("five_hour", 0.91, 1_798_660_000_000)]);
     }
 
     #[test]
