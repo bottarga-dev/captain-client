@@ -144,6 +144,15 @@ function home() {
 
   if (look.trouble) out.push(el("div", { class: "band bad wrap" }, look.trouble));
   if (!look.claude) out.push(el("div", { class: "band bad" }, "Claude Code was not found on this computer. Install it and sign in, then open Captain again."));
+  // What keeps a whole team from getting work, said at the top where it cannot be missed, with the way to the page that fixes it.
+  for (const t of s.teams) {
+    if (!t.problem || !t.online) continue;
+    const mine = look.teams.find((x) => x.name === t.name);
+    const none = /^No repo is linked/.test(t.problem);
+    out.push(el("div", { class: "band row" },
+      el("span", { class: "grow wrap" }, none ? "Agents cannot start yet: no GitHub repo is linked to " + t.name + ". An admin of the team connects GitHub on its board." : t.name + ": " + t.problem),
+      mine && btn(none ? "Open the board" : "Open Captain", () => open(mine, "board"))));
+  }
   if (s.paused) out.push(el("div", { class: "band" }, s.running.length ? "Paused. Agents finish what they are doing, then take nothing new." : "Paused. Nothing new is taken."));
   if (asking.length) {
     out.push(el("button", { class: "need", on: { click: () => open(teamOf(asking[0]), "needs-me") } },
