@@ -4,7 +4,7 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, merge, now, uuid};
+use crate::{Result, git, merge, now, release, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -74,6 +74,7 @@ pub enum Event {
     Doing { session: String, words: String },
     Ended { session: String, how: Ended },
     Merged { team: String, issue: String, outcome: merge::Outcome },
+    Released { team: String, work: Value, outcome: std::result::Result<(), String> },
     Pause(bool),
     /// The settings on disk changed: repos, or a team was added.
     Reload,
@@ -101,6 +102,8 @@ struct Team {
 
 /// A short run that is not work on an issue.
 struct Side {
+    /// Which of Captain's tool sets the run gets: captain, reviewer or release.
+    tools: &'static str,
     team: String,
     what: String,
     /// For a review: the repo and the copy of it that the reviewer reads.
@@ -124,6 +127,8 @@ struct Engine {
     sides: HashMap<String, Side>,
     /// Merges under way, as team and issue, so that none is started twice.
     merging: HashSet<(String, String)>,
+    /// Release steps in progress, by team, release, repo and step.
+    releasing: HashSet<String>,
     /// Runs whose conversation can go on, once a worker is free.
     resume: Vec<String>,
     events: Sender<Event>,
@@ -174,6 +179,7 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         active: HashMap::new(),
         sides: HashMap::new(),
         merging: HashSet::new(),
+        releasing: HashSet::new(),
         resume: vec![],
         events: events.clone(),
         paused: false,
@@ -275,6 +281,12 @@ impl Engine {
                     let _ = t.client.call("merge_result", json!({ "issue": issue, "ok": outcome.ok, "again": outcome.again, "note": outcome.note }), None);
                 }
                 self.merging.remove(&(team, issue));
+            }
+            Event::Released { team, work, outcome } => {
+                if let Some(t) = self.teams.iter().find(|t| t.connection.team() == team) {
+                    let _ = t.client.call("release_result", json!({ "release": work["release"], "repo": work["repo"], "step": work["step"], "ok": outcome.is_ok(), "note": outcome.err() }), None);
+                }
+                self.releasing.remove(&release_key(&team, &work));
             }
             Event::Pause(paused) => {
                 self.paused = paused;
@@ -406,6 +418,12 @@ impl Engine {
             if answer["review_run"].is_object() {
                 self.review(i, &answer["review_run"]);
             }
+            if answer["release_run"].is_object() {
+                self.plan_release(i, &answer["release_run"]);
+            }
+        }
+        for work in answer["releases"].as_array().cloned().unwrap_or_default() {
+            self.release(i, work);
         }
         for due in answer["merges"].as_array().cloned().unwrap_or_default() {
             self.merge(i, &due);
@@ -505,7 +523,7 @@ impl Engine {
             text("project")
         );
         let Ok(folder) = self.home.run_folder(&text("run")) else { return };
-        let side = Side { team: self.teams[i].connection.team().to_string(), what: format!("Ordering {} in {}", text("column"), text("project")), copy: None };
+        let side = Side { tools: "captain", team: self.teams[i].connection.team().to_string(), what: format!("Ordering {} in {}", text("column"), text("project")), copy: None };
         self.side_run(i, run, side, prompt, folder);
     }
 
@@ -531,12 +549,40 @@ impl Engine {
             repo,
             text("title")
         );
-        let side = Side { team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.map(|l| (l.path, folder.clone())) };
+        let side = Side { tools: "reviewer", team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.map(|l| (l.path, folder.clone())) };
         self.side_run(i, run, side, prompt, folder);
     }
 
+    /// A release run: a short conversation that reads what a milestone finished, chooses the version and writes the notes.
+    fn plan_release(&mut self, i: usize, run: &Value) {
+        let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
+        let prompt = format!(
+            "You plan the release of the milestone {} of the project {}. Call get_release to read what was finished and the last version. Choose the next version: raise the first number for changes that break what users rely on, the second for new features, the third for fixes only. Write release notes for the people who use the project, in plain words, grouped as New, Changed and Fixed, leaving out a group that is empty. Then call save_release once and stop. Change no files.",
+            text("milestone"),
+            text("project")
+        );
+        let Ok(folder) = self.home.run_folder(&text("run")) else { return };
+        let side = Side { tools: "release", team: self.teams[i].connection.team().to_string(), what: format!("Planning the release of {}", text("milestone")), copy: None };
+        self.side_run(i, run, side, prompt, folder);
+    }
+
+    /// One step of a release in one repo: make the draft, or publish it. It runs beside the workers and takes none.
+    fn release(&mut self, i: usize, work: Value) {
+        let team = self.teams[i].connection.team().to_string();
+        if !self.releasing.insert(release_key(&team, &work)) {
+            return;
+        }
+        let (events, program) = (self.events.clone(), self.config.gh.clone().unwrap_or_else(merge::find));
+        std::thread::spawn(move || {
+            let text = |key: &str| work[key].as_str().unwrap_or_default();
+            let outcome = release::step(&program, text("step"), text("repo"), text("tag"), text("target"), text("notes"));
+            let _ = events.send(Event::Released { team, work, outcome });
+        });
+    }
+
     fn side_run(&mut self, i: usize, run: &Value, side: Side, prompt: String, folder: PathBuf) {
-        let (tools, doing) = if side.copy.is_some() { ("reviewer", "Reading the change") } else { ("captain", "Reading the column") };
+        let tools = side.tools;
+        let doing = match tools { "reviewer" => "Reading the change", "release" => "Reading what was finished", _ => "Reading the column" };
         let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
         let (id, token) = (text("run"), text("token"));
         let (url, team_id) = (self.teams[i].connection.url.clone(), side.team.clone());
@@ -603,7 +649,7 @@ impl Engine {
             Ended::TimedOut => Some("The run took too long".into()),
             Ended::Stopped => Some("The computer stopped the run".into()),
         };
-        let ended = if side.copy.is_some() { "review_run_ended" } else { "captain_run_ended" };
+        let ended = match side.tools { "reviewer" => "review_run_ended", "release" => "release_run_ended", _ => "captain_run_ended" };
         if let Some((repo, folder)) = &side.copy {
             git::remove_review_copy(repo, folder);
         }
@@ -807,7 +853,7 @@ impl Engine {
                 .map(view)
                 .chain(self.sides.iter().filter_map(|(run, side)| {
                     let active = self.active.get(run)?;
-                    Some(RunStatus { issue: if side.copy.is_some() { "Reviewer" } else { "Captain" }.into(), title: side.what.clone(), repo: String::new(), since: active.since, doing: active.doing.clone(), site: String::new(), asking: false })
+                    Some(RunStatus { issue: match side.tools { "reviewer" => "Reviewer", "release" => "Release", _ => "Captain" }.into(), title: side.what.clone(), repo: String::new(), since: active.since, doing: active.doing.clone(), site: String::new(), asking: false })
                 }))
                 .collect(),
             waiting: self.runs.iter().filter(|r| !self.active.contains_key(&r.session)).map(view).collect(),
@@ -857,3 +903,6 @@ fn first_prompt(issue: &Value, id: &str, default_branch: &str, earlier: bool) ->
     out
 }
 
+fn release_key(team: &str, work: &Value) -> String {
+    format!("{team} {} {} {}", work["release"], work["repo"], work["step"])
+}
