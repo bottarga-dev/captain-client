@@ -136,6 +136,14 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   assert.equal(readFileSync(join(box, "notes-v0.1.0"), "utf8"), "## New\n- Easy");
   assert.equal(readFileSync(join(box, "release-v0.1.0"), "utf8").trim(), "false");
 
+  // What lands on the person's Needs me page is said at their computer, here an issue that waits for a go to start.
+  await call("update_project", { id: project, approvals: { in_progress: true } });
+  const held = await add("Easy");
+  for (let i = 0; i < 300 && !heard.includes(`DR-${held} waits for your go to start`); i++) await new Promise((r) => setTimeout(r, 200));
+  assert.match(heard, new RegExp(`DR-${held} waits for your go to start\\. Easy`));
+  await call("save_issue", { issue: held, status: "backlog" });
+  await call("update_project", { id: project, approvals: { in_progress: false } });
+
   // Taking an issue back stops its agent.
   const slow = await add("Slow");
   await until("the slow issue starts", () => heard.includes(`DR-${slow} Slow`));

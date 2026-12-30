@@ -89,7 +89,7 @@ impl Watcher for Watch {
         let _ = self.0.emit("status", status);
         // A number on the Dock icon for what waits for the person, which shows even where notifications are off.
         if let Some(window) = self.0.get_webview_window("main") {
-            let asking = status.waiting.iter().filter(|r| r.asking).count() as i64;
+            let asking = status.needs.max(status.waiting.iter().filter(|r| r.asking).count()) as i64;
             let _ = window.set_badge_count((asking > 0).then_some(asking));
         }
         tray::refresh(&self.0);

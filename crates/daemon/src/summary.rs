@@ -37,6 +37,8 @@ pub enum Kind {
     HandedOver,
     Limit,
     Problem,
+    /// Something waits for the person's go: an approval, a start or a handover.
+    Approval,
 }
 
 fn many(n: usize, one: &str, more: &str) -> String {
@@ -82,6 +84,18 @@ pub fn words(notice: &Notice, now: i64) -> (Kind, String, String) {
         Notice::HandedOver { issue, title } => (Kind::HandedOver, format!("{issue} is ready for review"), title.clone()),
         Notice::LimitReached { until } => (Kind::Limit, "The subscription limit is reached".into(), format!("Work goes on in {}", minutes(*until, now))),
         Notice::Problem(why) => (Kind::Problem, "Captain has a problem".into(), why.clone()),
+        Notice::Needs { kind, issue, title } => {
+            let (kind, words) = match kind.as_str() {
+                "question" => (Kind::Question, format!("{issue} has a question for you")),
+                "answered" => (Kind::Question, format!("A captain answered a question on {issue}")),
+                "stuck" => (Kind::Failed, format!("Agents gave up on {issue}")),
+                "start" => (Kind::Approval, format!("{issue} waits for your go to start")),
+                "handover" => (Kind::Approval, format!("{issue} waits for your go to be reviewed")),
+                _ => (Kind::Approval, format!("{issue} waits for your approval")),
+            };
+            (kind, words, title.clone())
+        }
+        Notice::Waiting { count } => (Kind::Approval, format!("{} for you", many(*count, "thing waits", "things wait")), "Open Needs me on the Captain website to see them.".into()),
     }
 }
 
@@ -115,6 +129,17 @@ mod tests {
         assert_eq!(mood(&status, 0).0, Mood::Paused);
         status.waiting.push(run(true));
         assert_eq!(mood(&status, 0), (Mood::Needs, "1 question for you".into()));
+    }
+
+    #[test]
+    fn what_waits_for_the_person_is_said_in_plain_words() {
+        let say = |kind: &str| words(&Notice::Needs { kind: kind.into(), issue: "CAP-3".into(), title: "Fix it".into() }, 0);
+        assert_eq!(say("approval"), (Kind::Approval, "CAP-3 waits for your approval".into(), "Fix it".into()));
+        assert_eq!(say("start").1, "CAP-3 waits for your go to start");
+        assert_eq!(say("stuck"), (Kind::Failed, "Agents gave up on CAP-3".into(), "Fix it".into()));
+        assert_eq!(say("answered").0, Kind::Question);
+        assert_eq!(words(&Notice::Waiting { count: 1 }, 0).1, "1 thing waits for you");
+        assert_eq!(words(&Notice::Waiting { count: 3 }, 0).1, "3 things wait for you");
     }
 
     #[test]

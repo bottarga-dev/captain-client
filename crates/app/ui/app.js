@@ -16,6 +16,7 @@ const NOTICES = [
   ["question", "An agent has a question", "It waits until you answer"],
   ["failed", "An agent stopped", "It could not finish an issue"],
   ["handed_over", "Work is ready for review", "An agent handed an issue over"],
+  ["approval", "Something waits for your go", "An approval, or your go to start or review"],
   ["limit", "Subscription limit reached", "Work pauses until it resets"],
   ["problem", "Captain has a problem", "Such as Claude Code not being signed in"],
 ];
@@ -157,7 +158,12 @@ function home() {
     el("span", { class: "grow wrap" }, "This Mac does not show Captain's notifications, so you would miss it when an agent needs you."),
     btn("Fix", () => go("settings"))));
   if (s.paused) out.push(el("div", { class: "band" }, s.running.length ? "Paused. Agents finish what they are doing, then take nothing new." : "Paused. Nothing new is taken."));
-  if (asking.length) {
+  if ((s.needs || 0) > asking.length && look.teams.length) {
+    // More waits than this computer's own questions: approvals, a go, or a question from another computer.
+    out.push(el("button", { class: "need", on: { click: () => open(look.teams[0], "needs-me") } },
+      el("span", { class: "grow cut" }, s.needs === 1 ? "1 thing needs you" : s.needs + " things need you"),
+      el("span", { class: "go" }, "Open")));
+  } else if (asking.length) {
     out.push(el("button", { class: "need", on: { click: () => open(teamOf(asking[0]), "needs-me") } },
       el("span", { class: "grow cut" }, asking.length === 1 ? asking[0].issue + " has a question for you" : asking.length + " questions need you"),
       el("span", { class: "go" }, "Answer")));

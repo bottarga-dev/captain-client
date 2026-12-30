@@ -33,6 +33,9 @@ pub struct Status {
     /// Tokens the Claude subscription used lately, on this computer, in and outside Captain.
     #[serde(default)]
     pub usage: Usage,
+    /// How many things wait for the person on the website's Needs me pages.
+    #[serde(default)]
+    pub needs: usize,
     pub at: i64,
 }
 
@@ -66,6 +69,10 @@ pub enum Notice {
     HandedOver { issue: String, title: String },
     LimitReached { until: i64 },
     Problem(String),
+    /// Something on the person's Needs me page that was not there before: a question, approval, start, handover, stuck or answered.
+    Needs { kind: String, issue: String, title: String },
+    /// What already waited for the person when Captain started.
+    Waiting { count: usize },
 }
 
 pub enum Event {
@@ -98,6 +105,8 @@ struct Team {
     known: bool,
     removed: bool,
     due: Instant,
+    /// What waits for the person in this team and has been said, by key. None until the first report.
+    told: Option<HashSet<String>>,
 }
 
 /// A short run that is not work on an issue.
@@ -127,6 +136,8 @@ struct Engine {
     sides: HashMap<String, Side>,
     /// Merges under way, as team and issue, so that none is started twice.
     merging: HashSet<(String, String)>,
+    /// What this computer has just told the person itself, so that the same news from Captain is not said twice.
+    said: HashSet<(&'static str, String)>,
     /// Release steps in progress, by team, release, repo and step.
     releasing: HashSet<String>,
     /// Runs whose conversation can go on, once a worker is free.
@@ -181,6 +192,7 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         active: HashMap::new(),
         sides: HashMap::new(),
         merging: HashSet::new(),
+        said: HashSet::new(),
         releasing: HashSet::new(),
         resume: vec![],
         events: events.clone(),
@@ -215,6 +227,7 @@ impl Team {
             known: false,
             removed: false,
             due: Instant::now(),
+            told: None,
         }
     }
 }
@@ -392,6 +405,30 @@ impl Engine {
         team.workers = answer["workers"].as_u64().unwrap_or(1) as usize;
         team.status.online = true;
         team.status.working = answer["working"] == true;
+        // Whatever is new on the person's Needs me page gets a notification, once.
+        let needs: Vec<&Value> = answer["needs"].as_array().into_iter().flatten().collect();
+        let keys: HashSet<String> = needs.iter().filter_map(|n| Some(n["key"].as_str()?.to_string())).collect();
+        match team.told.replace(keys) {
+            // At the start one notification sums up what was already waiting.
+            None if !needs.is_empty() => self.watcher.notice(Notice::Waiting { count: needs.len() }),
+            None => {}
+            Some(told) => {
+                let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+                for need in needs.iter().filter(|n| n["key"].as_str().is_some_and(|k| !told.contains(k))) {
+                    let (kind, issue) = (text(&need["kind"]), text(&need["issue"]));
+                    // This computer has already said so itself, when its own agent asked or handed the issue in.
+                    let said = match kind.as_str() {
+                        "question" => self.said.remove(&("question", issue.clone())),
+                        "approval" | "handover" => self.said.remove(&("handed", issue.clone())),
+                        _ => false,
+                    };
+                    if !said {
+                        self.watcher.notice(Notice::Needs { kind, issue, title: text(&need["title"]) });
+                    }
+                }
+            }
+        }
+        let team = &mut self.teams[i];
         let unlinked: Vec<&str> = answer["unlinked"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         team.branches = answer["repos"]
             .as_array()
@@ -816,12 +853,14 @@ impl Engine {
             Err(_) => {
                 let handed_over = client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|i| i["status"] == "in_review" || !i["handover"].is_null());
                 if handed_over && matches!(how, Ended::Finished(_)) {
+                    self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
                 }
                 return self.drop_run(session);
             }
         };
         if state == "awaiting_input" {
+            self.said.insert(("question", issue.clone()));
             return self.watcher.notice(Notice::Question { issue, title });
         }
         let give_back = |note: String, failed: bool| {
@@ -937,6 +976,7 @@ impl Engine {
             paused_until: self.paused_until,
             problem: self.problem.clone(),
             kept: self.kept.clone(),
+            needs: self.teams.iter().filter(|t| !t.removed).filter_map(|t| t.told.as_ref()).map(HashSet::len).sum(),
             usage: self.used.1,
             at: self.shown.at,
         };
