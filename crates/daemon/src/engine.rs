@@ -496,7 +496,8 @@ impl Engine {
         self.runs.push(Run {
             team: self.teams[i].connection.team().to_string(),
             title: text(&issue["title"]),
-            prompt: first_prompt(issue, &id, &default_branch, earlier),
+            prompt: first_prompt(issue, &id, &default_branch, earlier) + &team_note(&claim["note"]).unwrap_or_default(),
+            note_seen: claim["note"]["at"].as_i64().unwrap_or(0),
             claim_token: text(&claim["claim_token"]),
             conversation: uuid(),
             repo_path: local.path,
@@ -666,25 +667,32 @@ impl Engine {
         let prompt = if !self.runs[at].started {
             self.runs[at].prompt.clone()
         } else {
-            let answers = match team.client.call("log_activity", json!({ "session": session }), None) {
-                Ok(now) => now["answers"].as_array().cloned().unwrap_or_default(),
+            let now = match team.client.call("log_activity", json!({ "session": session }), None) {
+                Ok(now) => now,
                 // The next report shows what became of it.
                 Err(_) => return,
             };
+            let answers = now["answers"].as_array().cloned().unwrap_or_default();
+            // A note the team wrote for every agent since this one last read it.
+            let note = (now["note"]["at"].as_i64().unwrap_or(0) > self.runs[at].note_seen).then(|| team_note(&now["note"])).flatten();
+            if note.is_some() {
+                self.runs[at].note_seen = now["note"]["at"].as_i64().unwrap_or(0);
+            }
             let new: Vec<String> = answers
                 .iter()
                 .skip(self.runs[at].answers_seen)
                 .map(|a| format!("You asked: {}\nThe answer: {}", a["question"].as_str().unwrap_or_default(), a["answer"].as_str().unwrap_or_default()))
                 .collect();
             self.runs[at].answers_seen = answers.len();
-            if !new.is_empty() {
+            let next: String = if !new.is_empty() {
                 self.runs[at].nudged = false;
                 format!("Your team answered.\n\n{}\n\nCarry on with the issue.", new.join("\n\n"))
             } else if self.runs[at].nudged {
                 "You stopped, but the issue is still open. If the work is done and pushed, call finish_issue now. If you need a decision, call ask_human. If you cannot go on, call release_issue and say why.".into()
             } else {
                 "You were interrupted. Check the state of your files and carry on with the issue.".into()
-            }
+            };
+            next + &note.unwrap_or_default()
         };
         let run = self.runs[at].clone();
         let run_folder = match self.home.run_folder(session) {
@@ -901,6 +909,12 @@ fn first_prompt(issue: &Value, id: &str, default_branch: &str, earlier: bool) ->
     }
     out += "</issue>\n\nCall get_issue if you need its links, comments or earlier answers.";
     out
+}
+
+/// The team's note for every agent on a project, as a prompt reads it.
+fn team_note(note: &Value) -> Option<String> {
+    let text = note["text"].as_str()?.trim();
+    (!text.is_empty()).then(|| format!("\n\nYour team wrote this note for every agent on the project. Follow it where it applies to your issue:\n<team-note>\n{text}\n</team-note>\n"))
 }
 
 fn release_key(team: &str, work: &Value) -> String {

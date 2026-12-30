@@ -64,6 +64,9 @@ pub struct Run {
     pub prompt: String,
     pub started: bool,
     pub answers_seen: usize,
+    /// When the project's note for every agent was last changed, as far as this run has read it.
+    #[serde(default)]
+    pub note_seen: i64,
     pub nudged: bool,
     pub since: i64,
 }

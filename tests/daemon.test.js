@@ -70,8 +70,12 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
 
   const [easy, ask, forgetful] = [await add("Easy"), await add("Ask"), await add("Forgetful")];
+  // A note the team writes for every agent reaches each run with its first prompt.
+  await call("update_project", { id: (await call("get_team")).projects[0].id, note: "Do not change public routes" });
   start();
   await until("the easy issue is in review", async () => (await status(easy)) === "in_review");
+  const prompts = readdirSync(home).filter((f) => f.startsWith("conversation-")).map((f) => readFileSync(join(home, f), "utf8"));
+  assert.ok(prompts.length > 0 && prompts.every((p) => p.includes("<team-note>\nDo not change public routes\n</team-note>")));
   assert.equal(pushed(easy), "easy");
   await until("the machine shows as online", async () => (await machine()).online);
   await until("an agent that stops too early is reminded once", async () => (await status(forgetful)) === "in_review");
