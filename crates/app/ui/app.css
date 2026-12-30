@@ -3,7 +3,7 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 body { font: 500 14px/1.45 Figtree, -apple-system, system-ui, sans-serif; color: var(--ink); -webkit-user-select: none; user-select: none; cursor: default; }
-main { height: 100%; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+main { height: 100%; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; padding: 0; }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
 h1, h2, h3, p { margin: 0; }
@@ -26,7 +26,7 @@ h2.big { font-size: 26px; }
 .mark .lamp { fill: var(--wedge); }
 .mark.dim { opacity: 0.5; }
 
-.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--line); font-weight: 600; white-space: nowrap; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 34px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--line); font-weight: 500; white-space: nowrap; }
 .btn:hover { border-color: var(--sub); }
 .btn.pri { background: var(--pri); color: var(--onpri); border-color: transparent; }
 .btn.pri:hover { filter: brightness(1.06); }
@@ -34,7 +34,7 @@ h2.big { font-size: 26px; }
 .btn.wide { min-height: 48px; width: 100%; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .btn svg { width: 16px; height: 16px; }
-.back { width: 44px; height: 44px; margin: -8px 0 -8px -12px; display: grid; place-items: center; color: var(--sub); border-radius: 12px; flex: none; }
+.back { width: 44px; height: 44px; margin: -8px 0 -8px -12px; display: grid; place-items: center; color: var(--sub); border-radius: 6px; flex: none; }
 .back:hover { color: var(--ink); }
 .back svg { width: 18px; height: 18px; }
 .textlink { color: var(--softink); font-weight: 600; text-align: left; }
@@ -59,9 +59,9 @@ footer button { flex: 1; min-height: 48px; font-weight: 600; display: flex; alig
 footer button:hover { background: var(--plain); }
 footer svg { width: 16px; height: 16px; color: var(--sub); }
 
-.code { padding: 14px 16px; border-radius: 14px; background: var(--soft); display: flex; flex-direction: column; gap: 10px; }
+.code { padding: 14px 16px; border-radius: 8px; background: var(--soft); display: flex; flex-direction: column; gap: 10px; }
 label { font-size: 13px; font-weight: 600; display: flex; flex-direction: column; gap: 6px; }
-input[type=text], input[type=password] { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 0 12px; min-height: 40px; width: 100%; -webkit-user-select: text; user-select: text; }
+input[type=text], input[type=password] { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 0 10px; min-height: 34px; width: 100%; -webkit-user-select: text; user-select: text; }
 .checks { display: flex; flex-direction: column; gap: 8px; }
 .checks .row { gap: 9px; }
 .checks svg { width: 18px; height: 18px; flex: none; }
