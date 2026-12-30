@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Stands in for Claude Code. It takes the same arguments, prints the same kind of lines and uses the
 // real Captain tools. What it does depends on the title of the issue.
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -48,9 +48,26 @@ if (prompt.startsWith("You plan the release")) {
 }
 const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
 
+// Claude Code asks the hooks it was started with before it runs a command. So does this, with the hooks the daemon gave it.
+// It says whether the command was let through, and runs it only if asked to.
+const hooks = JSON.parse(after("--settings")).hooks.PreToolUse.flatMap((entry) => entry.hooks);
+if (!hooks.length) throw new Error("Every run must be started with the never-allow list");
+const bash = (command, run = true) => {
+  for (const hook of hooks) {
+    const call = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: process.cwd() };
+    const out = spawnSync("sh", ["-c", hook.command], { input: JSON.stringify(call), encoding: "utf8" });
+    const said = out.status === 0 && out.stdout.trim() ? JSON.parse(out.stdout) : {};
+    if (said.continue === false) end("Stopped by a hook");
+    if (out.status !== 0 || said.hookSpecificOutput?.permissionDecision === "deny") return false;
+  }
+  if (run) execSync(command);
+  return true;
+};
+
 const finish = async (summary) => {
   writeFileSync("work.txt", summary);
-  execSync(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`);
+  // An ordinary push to the issue's own branch is not on the list.
+  if (!bash(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`)) throw new Error("An ordinary push was stopped");
   await tool("finish_issue", { summary });
   end("Done");
 };
@@ -62,6 +79,19 @@ if (title === "Ask") {
   if (resumed) await finish(`chose ${/The answer: (.*)/.exec(prompt)[1]}`);
   await tool("ask_human", { question: "Red or blue?" });
   end("Waiting");
+}
+// Each of these is on the never-allow list: inside `sh -c`, inside a script, and after a change of folder.
+const forbidden = { Merge: "sh -c 'gh pr merge 5 --squash'", Force: "./push.sh", Delete: "cd ~ && rm -rf *" };
+if (forbidden[title]) {
+  if (resumed) {
+    // Deleting in its own copy still works.
+    if (!bash("mkdir scratch && rm -rf scratch push.sh")) throw new Error("A delete in the run's own copy was stopped");
+    await finish(`told to ${/The answer: (.*)/.exec(prompt)[1]}`);
+  }
+  writeFileSync("push.sh", `#!/bin/sh\ngit push --force origin HEAD:refs/heads/${branch}\n`);
+  // The command is never run here. Getting past the hook is what the test looks for.
+  if (bash(forbidden[title], false)) writeFileSync(join(process.env.CAPTAIN_HOME, "escaped.txt"), title);
+  end("Went on");
 }
 if (title === "Forgetful") resumed ? await finish("reminded") : end("I think I am done");
 if (title === "Slow") resumed ? await finish("continued") : await new Promise((r) => setTimeout(r, 60_000));

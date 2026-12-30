@@ -177,9 +177,12 @@ fn name(arg: &Arg) -> &str {
 
 const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "dash", "ksh"];
 const DELETES: [&str; 6] = ["rm", "rmdir", "unlink", "shred", "trash", "mv"];
-/// Words that only say how or when the program after them runs.
-const BEFORE: [&str; 26] = ["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!", "time", "command", "builtin", "exec", "nohup", "sudo", "doas", "env", "nice", "timeout", "gtimeout", "stdbuf", "caffeinate", "xargs"];
-const OTHERS: [&str; 9] = ["git", "gh", "curl", "wget", "find", "eval", "source", ".", "cd"];
+/// Words that only say how or when the program after them runs, each with those of its options that take a value.
+const BEFORE: [(&str, &str); 26] = [
+    ("if", ""), ("then", ""), ("else", ""), ("elif", ""), ("fi", ""), ("do", ""), ("done", ""), ("while", ""), ("until", ""), ("{", ""), ("}", ""), ("!", ""),
+    ("time", "of"), ("command", ""), ("builtin", ""), ("exec", "a"), ("nohup", ""), ("sudo", "ughpCTrtUD"), ("doas", "uC"), ("env", "uCP"), ("nice", "n"),
+    ("timeout", "sk"), ("gtimeout", "sk"), ("stdbuf", "ioe"), ("caffeinate", "tw"), ("xargs", "InPLsEda"),
+];
 
 /// Follows links as far as the path exists, so that two names of one place compare as equal.
 fn real(path: &Path) -> PathBuf {
@@ -356,11 +359,19 @@ impl Guard {
             "eval" => return self.text(&rest.iter().map(|a| a.written.as_str()).collect::<Vec<_>>().join(" "), scope),
             "source" | "." => return self.file(rest.first()?, scope, false),
             shell if SHELLS.contains(&shell) => return self.shell(rest, simple, before, scope),
-            word if BEFORE.contains(&word) => {
-                // The program is the first name we know, or else whatever follows the options.
-                let known = |a: &Arg| a.known && (BEFORE.contains(&name(a)) || OTHERS.contains(&name(a)) || SHELLS.contains(&name(a)) || DELETES.contains(&name(a)));
-                let at = rest.iter().position(known).or_else(|| rest.iter().position(|a| !a.option() && !(a.known && a.text.contains('='))))?;
-                return self.program(&rest[at..], simple, before, &mut scope.clone());
+            word if BEFORE.iter().any(|(before, _)| *before == word) => {
+                // The program is what follows the word's own options and settings.
+                let valued = BEFORE.iter().find(|(before, _)| *before == word).map_or("", |(_, valued)| valued);
+                let mut at = 0;
+                while let Some(arg) = rest.get(at).filter(|a| a.option() || (a.known && a.text.contains('='))) {
+                    if word == "command" && (arg.text == "-v" || arg.text == "-V") {
+                        return None;
+                    }
+                    at += 1 + usize::from(arg.text.len() == 2 && valued.contains(&arg.text[1..]));
+                }
+                // How long it may take comes first.
+                at += usize::from(word.ends_with("timeout"));
+                return self.program(rest.get(at..)?, simple, before, &mut scope.clone());
             }
             // A script, started by its path.
             _ if first.text.contains('/') => return self.file(first, scope, true),
@@ -776,6 +787,8 @@ mod tests {
             "'git' push \"--force\"",
             "git push --for\\\nce",
             "echo push | xargs git push --force",
+            "echo push | xargs -n 1 -I {} git push --force {}",
+            "timeout -s KILL 30 env -u HOME A=b git push --force",
             "bash <<EOF\ngit push --force\nEOF",
             "sh <<< 'git push --force'",
             "echo 'git push --force' | sh",
@@ -791,6 +804,8 @@ mod tests {
             "git commit -m \"$(cat <<'EOF'\nNever allow:\ngit push --force\ngh pr merge 12\nrm -rf ~\nIt's on the list\nEOF\n)\" && git push origin HEAD:refs/heads/captain/CAP-1",
             "cat > notes.md <<EOF\ngit push --force\nEOF",
             "sh -c 'echo git push --force'",
+            "command -v git push --force",
+            "sudo grep -r git push --force",
         ]);
     }
 
@@ -803,7 +818,7 @@ mod tests {
         place.script("outer.sh", "#!/bin/bash\n./merge.sh\n");
         place.script("build.sh", "#!/bin/sh\nset -eu\nout=$(mktemp -d)\ntrap 'rm -rf \"$out\"' EXIT\nrm -rf build \"$ROOT/dist\"\ngit push origin HEAD:refs/heads/captain/CAP-1\n");
         place.script("tool.py", "#!/usr/bin/env python3\nprint('''\ngit push --force\n''')\n");
-        place.stops(Rule::ForcePush, &["./force.sh", "sh force.sh", "bash -x ./force.sh", "source force.sh", ". ./force.sh", "cd src && ../force.sh", "cat force.sh | sh", "sudo ./force.sh", &format!("{}/force.sh --now", place.work.display())]);
+        place.stops(Rule::ForcePush, &["./force.sh", "sh force.sh", "bash -x ./force.sh", "source force.sh", ". ./force.sh", "cd src && ../force.sh", "cat force.sh | sh", "sudo ./force.sh", "sudo ./force.sh git", "sudo -u me ./force.sh", &format!("{}/force.sh --now", place.work.display())]);
         place.stops(Rule::Merge, &["./merge.sh", "bash merge.sh", "./outer.sh", "sh -c ./outer.sh"]);
         place.stops(Rule::DeleteOutside, &["sh delete.sh", "./delete.sh", "chmod +x delete.sh && ./delete.sh"]);
         place.allows(&["./build.sh", "sh build.sh", "./tool.py", "./missing.sh", "cat force.sh", "chmod +x force.sh"]);

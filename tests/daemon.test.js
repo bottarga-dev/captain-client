@@ -90,6 +90,21 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await until("the copies are removed", () => copies().length === 0);
   assert.equal(readFileSync(join(clone, "readme.md"), "utf8"), "my own unsaved change");
 
+  // The never-allow list. Each attempt is stopped before it runs and becomes a question: a merge inside `sh -c`, a force push inside a script, a delete outside the copy.
+  const tried = { Merge: /merge into the default branch[^]*gh pr merge 5 --squash/, Force: /force push[^]*git push --force origin/, Delete: /delete or move files outside its own copy[^]*rm -rf \*/ };
+  const stopped = {};
+  for (const title of Object.keys(tried)) stopped[title] = await add(title);
+  await until("each attempt becomes a question", async () => (await call("needs_me")).questions.length === 3);
+  const questions = (await call("needs_me")).questions;
+  for (const [title, words] of Object.entries(tried)) assert.match(questions.find((q) => q.title === title).text, words);
+  assert.ok(!existsSync(join(home, "escaped.txt")), "nothing on the list got past the daemon");
+  // The run waits like after any other question. With the answer it goes on, and its ordinary push and a delete in its own copy still work.
+  for (const q of questions) await call("answer_question", { question: q.question, answer: "leave it" });
+  for (const [title, number] of Object.entries(stopped)) {
+    await until(`${title} goes on after the answer`, async () => (await status(number)) === "in_review");
+    assert.equal(pushed(number), "told to leave it");
+  }
+
   // A captain orders a column, on a machine whose owner allowed it. This one puts the newest first.
   const project = (await call("get_team")).projects[0].id;
   await call("update_agent", { id: agent.id, captains: true });

@@ -20,6 +20,22 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### What no agent may do
+
+A short list of things is never done by an agent on its own, whatever its prompt, the issue, a project note or a file in the repo says:
+
+- **Merging.** `gh pr merge`, the same asked of GitHub's API directly, `git merge` or `git pull <remote> <branch>` while the default branch is checked out, and any push to the default branch.
+- **Force pushing.** `git push` with `--force`, `-f`, `--force-with-lease`, `--force-if-includes` or `--mirror`, and a push of a `+refspec`.
+- **Deleting or moving files outside the issue's own copy of the repo.** `rm`, `rmdir`, `unlink`, `shred`, `trash` and `mv` on a path outside it, `git clean`, `git rm` and `git worktree remove` outside it, and `find` with `-delete` or with `-exec rm` that starts outside it. The computer's folders for temporary files (`/tmp`, `$TMPDIR`) are not counted as outside.
+
+The daemon starts every run, also captain, reviewer and release runs, with a Claude Code hook that calls `captain guard` before each tool. The guard reads the command before it runs, and reads on into `sh -c`, `eval`, `$(...)`, text piped or fed to a shell, and scripts that the command starts. A command on the list is not run. The guard posts a question on the issue that says what the agent tried and which command it was, and the run stops and waits like after any other question. Nobody can answer "go ahead": if it should happen, a person does it and tells the agent how to go on. If the guard itself cannot run, no tool runs.
+
+An ordinary push to the issue's `captain/<issue>` branch, merging the default branch into the issue's own branch, and deletes inside the copy all work as before. The merge that the reviewer's computer does after approval is the daemon's own and is not affected.
+
+The list is `Rule` in `crates/daemon/src/guard.rs`, with a test for each entry. The hook is given on the command line when the run starts, so a settings file in the repo cannot remove it or switch hooks off.
+
+The guard reads commands; it does not fence the agent in. It stops what it can see is on the list. A path it cannot work out from the text, such as `rm -rf "$DIR"` with a variable set somewhere else, is let through, and so is a program in another language that does these things itself.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.
@@ -44,7 +60,7 @@ The app is not signed with an Apple Developer account yet, so the first time, ri
 
 ## Test it
 
-`cargo test --workspace` runs the unit tests. `scripts/check-app.sh` checks that the menu bar app still compiles for a Mac, from any computer.
+`cargo test --workspace` runs the unit tests, among them one per entry of the never-allow list. `scripts/check-app.sh` checks that the menu bar app still compiles for a Mac, from any computer.
 
 `tests/daemon.test.js` runs the real program against the real Captain server, a real git repo and a stand-in for Claude Code. It needs a checkout of the captain repo with `npm ci` and `npm run build:web` done in it:
 
