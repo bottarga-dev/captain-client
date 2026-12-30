@@ -2,7 +2,7 @@
 
 use captain_daemon::engine::{self, Event, Notice, Status, Watcher};
 use captain_daemon::store::Home;
-use captain_daemon::{Result, now, setup, summary};
+use captain_daemon::{Result, now, setup, summary, usage};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
@@ -88,6 +88,9 @@ fn describe(status: &Status) -> Vec<String> {
     }));
     lines.extend(status.running.iter().map(|r| format!("  {} {}", r.issue, r.title)));
     lines.extend(status.waiting.iter().map(|r| format!("  {} {} (waiting)", r.issue, r.title)));
+    if status.usage.week > 0 {
+        lines.push(format!("Claude used {} tokens in the last five hours, {} this week", usage::short(status.usage.five_hours), usage::short(status.usage.week)));
+    }
     lines.extend(status.problem.iter().cloned());
     if !status.kept.is_empty() {
         lines.push(format!("Copies with work that is not on GitHub, yours to check and delete:\n  {}", status.kept.join("\n  ")));

@@ -166,7 +166,7 @@ function home() {
     const bar = el("div", { class: "bar" }, Array.from({ length: Math.max(s.workers, s.running.length, 1) }, (_, n) => el("i", { class: n < s.running.length ? "on" : "" })));
     scroll.append(sec(
       el("div", { class: "label" }, s.running.length + " of " + s.workers + (s.workers === 1 ? " worker busy" : " workers busy")),
-      bar, running,
+      bar, used(s.usage), running,
       !running.length && el("div", { class: "empty" }, s.problem || (s.paused ? "" : "Agents start by themselves when an issue is ready for them."))));
     if (s.problem && running.length) scroll.append(sec(el("div", { class: "label" }, "Something is wrong"), sub(s.problem, "wrap")));
     if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
@@ -263,3 +263,9 @@ listen("status", refresh);
 listen("shown", refresh);
 setInterval(() => { if (look && !busy && document.activeElement?.tagName !== "INPUT") draw(); }, 30000);
 refresh();
+
+// Tokens the Claude subscription used on this computer. Claude does not tell the plan's limit, so this is a count, not a share.
+function short(n) { return n < 1000 ? String(n) : n < 1e6 ? Math.floor(n / 1000) + "k" : (n / 1e6).toFixed(1) + "M"; }
+function used(usage) {
+  return usage && usage.week > 0 && sub("Claude used " + short(usage.five_hours) + " tokens in the last 5 hours, " + short(usage.week) + " this week", "wrap");
+}
