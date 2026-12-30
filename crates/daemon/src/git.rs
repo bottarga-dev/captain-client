@@ -46,8 +46,8 @@ pub fn remote_branch(issue: &str) -> String {
 }
 
 /// Makes a fresh copy that starts from earlier work on the issue if there is any, else from the default branch.
-/// Says whether there was earlier work.
-pub fn prepare(repo: &Path, folder: &Path, local_branch: &str, issue: &str, default_branch: &str) -> Result<bool> {
+/// Says whether there was earlier work. With `hooks`, pushes from the copy are checked by Captain's hook.
+pub fn prepare(repo: &Path, folder: &Path, local_branch: &str, issue: &str, default_branch: &str, hooks: Option<&Path>) -> Result<bool> {
     let earlier = remote_branch(issue);
     let fetch = |branch: &str| git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
     let found = !git(repo, &["ls-remote", "--heads", "origin", &format!("refs/heads/{earlier}")])?.is_empty();
@@ -57,20 +57,23 @@ pub fn prepare(repo: &Path, folder: &Path, local_branch: &str, issue: &str, defa
         fetch(default_branch)?;
     }
     std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(|e| e.to_string())?;
-    let folder = folder.to_str().ok_or("The folder name is not plain text")?;
-    git(repo, &["worktree", "add", "--quiet", "--no-track", "-b", local_branch, folder, &format!("refs/remotes/origin/{start}")])?;
+    git(repo, &["worktree", "add", "--quiet", "--no-track", "-b", local_branch, folder.to_str().ok_or("The folder name is not plain text")?, &format!("refs/remotes/origin/{start}")])?;
+    if let Some(hooks) = hooks {
+        crate::hooks::protect(folder, hooks, default_branch)?;
+    }
     Ok(found)
 }
 
 /// A copy of the repo at one commit of a pull request, for a reviewer to read. Nothing is committed in it.
-pub fn review_copy(repo: &Path, folder: &Path, branch: &str, head: &str) -> Result<()> {
+pub fn review_copy(repo: &Path, folder: &Path, branch: &str, head: &str, default_branch: &str, hooks: Option<&Path>) -> Result<()> {
     // Both come from Captain and end up in a command, so they must look like what they are.
     if head.len() < 7 || !head.chars().all(|c| c.is_ascii_hexdigit()) || branch.starts_with('-') || branch.contains([' ', ':', '\\']) {
         return Err("The pull request's branch or commit has an unusual name".into());
     }
     git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")])?;
     std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(|e| e.to_string())?;
-    git(repo, &["worktree", "add", "--quiet", "--detach", folder.to_str().ok_or("The folder name is not plain text")?, head]).map(|_| ())
+    git(repo, &["worktree", "add", "--quiet", "--detach", folder.to_str().ok_or("The folder name is not plain text")?, head])?;
+    hooks.map_or(Ok(()), |hooks| crate::hooks::protect(folder, hooks, default_branch))
 }
 
 /// Removes a reviewer's copy. It holds no work of anyone's, so whatever a review left in it goes too.

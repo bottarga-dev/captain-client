@@ -4,7 +4,7 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, merge, now, release, repos, uuid};
+use crate::{Result, git, hooks, merge, now, release, repos, rules, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,9 @@ pub struct Status {
     pub problem: Option<String>,
     /// Copies of a repo that hold work which is not on GitHub.
     pub kept: Vec<String>,
+    /// Repos whose default branch GitHub does not protect, each as a line for the person.
+    #[serde(default)]
+    pub unprotected: Vec<String>,
     /// Tokens the Claude subscription used lately, on this computer, in and outside Captain.
     #[serde(default)]
     pub usage: Usage,
@@ -69,6 +72,8 @@ pub enum Notice {
     HandedOver { issue: String, title: String },
     LimitReached { until: i64 },
     Problem(String),
+    /// GitHub lets anyone who can push force push to a repo's default branch, or change it without a pull request.
+    Unprotected { repo: String, words: String },
     /// Something on the person's Needs me page that was not there before: a question, approval, start, handover, stuck or answered.
     Needs { kind: String, issue: String, title: String },
     /// What already waited for the person when Captain started.
@@ -82,6 +87,8 @@ pub enum Event {
     Ended { session: String, how: Ended },
     Merged { team: String, issue: String, outcome: merge::Outcome },
     Released { team: String, work: Value, outcome: std::result::Result<(), String> },
+    /// What GitHub said about the rules of a repo's default branch.
+    Rules { repo: String, branch: String, found: rules::Found },
     Pause(bool),
     /// The settings on disk changed: repos, or a team was added.
     Reload,
@@ -149,6 +156,12 @@ struct Engine {
     /// Whether this computer can read each repo on GitHub, by lower-case name: the way in, or why not and when that was found.
     access: HashMap<String, std::result::Result<repos::Way, (String, Instant)>>,
     kept: Vec<String>,
+    /// The push hook and the `gh` that refuses merges, which go around every run.
+    tools: hooks::Tools,
+    /// What GitHub said about the default branch of each repo, by lower-case name, and when.
+    rules: HashMap<String, (String, rules::Found, Instant)>,
+    /// Repos that GitHub is being asked about right now.
+    asking: HashSet<String>,
     watcher: Box<dyn Watcher>,
     shown: Status,
     limit: Duration,
@@ -184,6 +197,7 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
     let teams: Vec<Team> = config.teams.iter().map(|c| Team::join(c, &events)).collect();
     let minutes = std::env::var("CAPTAIN_RUN_MINUTES").ok().and_then(|m| m.parse().ok()).unwrap_or(120);
     let runs = home.runs()?;
+    let tools = hooks::install(&home.0)?;
     let mut engine = Engine {
         home,
         config,
@@ -201,6 +215,9 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         problem: None,
         access: HashMap::new(),
         kept: vec![],
+        tools,
+        rules: HashMap::new(),
+        asking: HashSet::new(),
         watcher,
         shown: Status::default(),
         limit: Duration::from_secs(minutes * 60),
@@ -304,6 +321,18 @@ impl Engine {
                 }
                 self.releasing.remove(&release_key(&team, &work));
             }
+            Event::Rules { repo, branch, found } => {
+                self.asking.remove(&repo);
+                let news = !self.rules.get(&repo).is_some_and(|(_, before, _)| *before == found);
+                if let (true, Some(words)) = (news, rules::warning(&repo, &branch, &found)) {
+                    self.watcher.notice(Notice::Unprotected { repo: repo.clone(), words });
+                }
+                self.rules.insert(repo, (branch, found, Instant::now()));
+                if news {
+                    // Said to Captain at once, for the Machines page.
+                    self.all_due();
+                }
+            }
             Event::Pause(paused) => {
                 self.paused = paused;
                 self.all_due();
@@ -375,7 +404,8 @@ impl Engine {
             "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
             "sessions": self.runs.iter().filter(|r| r.team == id).map(|r| &r.session).collect::<Vec<_>>(),
-            "problem": if self.paused { Some("Paused at the computer".to_string()) } else { self.problem.clone().or_else(|| self.refused()) },
+            // What stops work comes first. An unprotected branch stops nothing, so it is said when nothing else is.
+            "problem": if self.paused { Some("Paused at the computer".to_string()) } else { self.problem.clone().or_else(|| self.refused()).or_else(|| self.unprotected(Some(team)).first().map(|line| line.chars().take(450).collect())) },
             "paused_until": self.paused_until,
         })
     }
@@ -448,6 +478,7 @@ impl Engine {
             // Said at once, so that Captain stops offering this computer issues of a repo it cannot read.
             let _ = self.teams[i].client.call("machine_sync", self.report(&self.teams[i], false), None);
         }
+        self.ask_about_rules(i);
         let team = &mut self.teams[i];
 
         let id = team.connection.team().to_string();
@@ -545,6 +576,42 @@ impl Engine {
         }
     }
 
+    /// Asks GitHub about the default branch of each repo of a team, beside the loop: when it is first seen, and again
+    /// from time to time. A branch without a rule is asked about more often, so the warning goes soon after the fix.
+    fn ask_about_rules(&mut self, i: usize) {
+        // Tests keep their repos in a folder, and GitHub knows nothing about those.
+        if std::env::var_os("CAPTAIN_GIT_BASE").is_some() && std::env::var_os("CAPTAIN_ASK_RULES").is_none() {
+            return;
+        }
+        let gh = self.config.gh.clone().unwrap_or_else(merge::find);
+        for (repo, branch) in self.teams[i].branches.clone() {
+            let fresh = self.rules.get(&repo).is_some_and(|(asked, found, when)| {
+                let minutes = match found { rules::Found::Protected => 360, rules::Found::Open { .. } => 10, rules::Found::Unknown(_) => 60 };
+                *asked == branch && when.elapsed() < Duration::from_secs(minutes * 60)
+            });
+            if fresh || !self.asking.insert(repo.clone()) {
+                continue;
+            }
+            let (events, gh) = (self.events.clone(), gh.clone());
+            std::thread::spawn(move || {
+                let found = rules::ask(&gh, &repo, &branch);
+                let _ = events.send(Event::Rules { repo, branch, found });
+            });
+        }
+    }
+
+    /// A line for each repo whose default branch GitHub does not protect: of one team, or of all.
+    fn unprotected(&self, team: Option<&Team>) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .rules
+            .iter()
+            .filter(|(repo, (branch, _, _))| self.teams.iter().any(|t| !t.removed && team.is_none_or(|only| std::ptr::eq(only, t)) && t.branches.get(*repo) == Some(branch)))
+            .filter_map(|(repo, (branch, found, _))| rules::warning(repo, branch, found))
+            .collect();
+        lines.sort();
+        lines
+    }
+
     /// The repo on this computer: one the person pointed to, or the one in the working folder, fetched on first need.
     fn local_repo(&mut self, repo: &str) -> Result<std::path::PathBuf> {
         if let Some(own) = self.config.repos.iter().find(|r| r.name.eq_ignore_ascii_case(repo)) {
@@ -579,7 +646,7 @@ impl Engine {
                 let name = format!("{id}-{}", &session[..6]);
                 let folder = self.copies(&repo).join(&name);
                 let local_branch = format!("captain-local/{name}");
-                git::prepare(&local, &folder, &local_branch, &id, &branch).map(|earlier| (local, folder, local_branch, branch, earlier))
+                git::prepare(&local, &folder, &local_branch, &id, &branch, Some(&self.tools.hooks)).map(|earlier| (local, folder, local_branch, branch, earlier))
             }
             (Err(why), _) => Err(why),
             _ => Err(format!("The repo {repo} is not set up on this computer")),
@@ -637,8 +704,9 @@ impl Engine {
         let (id, repo, issue) = (text("run"), text("repo"), text("issue"));
         let local = self.local_repo(&repo);
         let folder = self.copies(&repo).join(format!("review-{}", id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>()));
+        let main = self.teams[i].branches.get(&repo.to_lowercase()).cloned().unwrap_or_else(|| "main".into());
         let ready = match &local {
-            Ok(local) => git::review_copy(local, &folder, &text("branch"), &text("head")),
+            Ok(local) => git::review_copy(local, &folder, &text("branch"), &text("head"), &main, Some(&self.tools.hooks)),
             Err(why) => Err(why.clone()),
         };
         if let Err(why) = ready {
@@ -646,7 +714,6 @@ impl Engine {
             self.teams[i].status.problem = Some(why);
             return;
         }
-        let main = self.teams[i].branches.get(&repo.to_lowercase()).cloned().unwrap_or_else(|| "main".into());
         let prompt = format!(
             "You are the reviewer of pull request #{} in {}, which should finish the issue {issue}: {}. Call get_review to read the issue and what the agent said it did. This folder holds the pull request's commit. See the change with `git diff origin/{main}...HEAD`, read the code around it, and run the project's tests if that takes a few minutes at most. Judge three things: does it do what the issue asks, is it correct, and is it safe to merge. Do not change, commit or push anything, and do not merge. Then call save_review once: approve, or send_back with notes that tell the next agent exactly what to fix. Then stop.",
             run["number"],
@@ -697,6 +764,7 @@ impl Engine {
         let events = self.events.clone();
         let (program, use_api_key) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key);
         let limit = self.limit.min(Duration::from_secs(if tools == "captain" { 10 } else { 25 } * 60));
+        let bin = self.tools.bin.clone();
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -710,6 +778,7 @@ impl Engine {
                 resume: false,
                 prompt: &prompt,
                 limit,
+                first_on_path: Some(&bin),
             };
             let how = claude::run(&job, &stopper, |words| {
                 let _ = events.send(Event::Doing { session: id.clone(), words });
@@ -798,6 +867,10 @@ impl Engine {
             next + &note.unwrap_or_default()
         };
         let run = self.runs[at].clone();
+        // Set again at every turn: for a copy made before there was a hook, and for one whose setting a run changed.
+        if let Some(branch) = team.branches.get(&run.repo.to_lowercase()).filter(|_| run.folder.exists()) {
+            let _ = hooks::protect(&run.folder, &self.tools.hooks, branch);
+        }
         let run_folder = match self.home.run_folder(session) {
             Ok(folder) => folder,
             Err(why) => {
@@ -811,6 +884,7 @@ impl Engine {
         self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
+        let bin = self.tools.bin.clone();
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -824,6 +898,7 @@ impl Engine {
                 resume: run.started,
                 prompt: &prompt,
                 limit,
+                first_on_path: Some(&bin),
             };
             let how = claude::run(&job, &stopper, |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
@@ -976,6 +1051,7 @@ impl Engine {
             paused_until: self.paused_until,
             problem: self.problem.clone(),
             kept: self.kept.clone(),
+            unprotected: self.unprotected(None),
             needs: self.teams.iter().filter(|t| !t.removed).filter_map(|t| t.told.as_ref()).map(HashSet::len).sum(),
             usage: self.used.1,
             at: self.shown.at,

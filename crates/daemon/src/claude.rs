@@ -27,6 +27,8 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// A folder that goes first on the run's `PATH`: it holds the `gh` that refuses merges.
+    pub first_on_path: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +174,9 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(first) = job.first_on_path {
+        command.env("PATH", crate::hooks::path(first));
+    }
     if !job.use_api_key {
         // With a key in the environment, runs would be billed to it instead of the subscription.
         command.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");

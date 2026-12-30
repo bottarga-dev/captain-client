@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(place, workspace.join("repos/acme/web.git"));
         assert_eq!(ensure(&workspace, "acme/web", way, "gh").unwrap(), place);
         // A copy for a run can be made from it, as for a repo the person chose.
-        assert!(!crate::git::prepare(&place, &workspace.join("work/acme-web/GAL-1-abcdef"), "captain-local/GAL-1-abcdef", "GAL-1", "main").unwrap());
+        assert!(!crate::git::prepare(&place, &workspace.join("work/acme-web/GAL-1-abcdef"), "captain-local/GAL-1-abcdef", "GAL-1", "main", None).unwrap());
         assert!(workspace.join("work/acme-web/GAL-1-abcdef/a.txt").is_file());
 
         let refused = reach("acme/secret", "gh").unwrap_err();
