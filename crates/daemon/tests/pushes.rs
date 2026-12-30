@@ -183,8 +183,11 @@ fn the_stand_in_for_gh_refuses_merges_and_passes_the_rest_on() {
     assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().collect::<Vec<_>>(), passed.iter().map(|args| args.join(" ")).collect::<Vec<_>>());
 
     // Without a real gh the stand-in says so, and does not call itself for ever.
-    let alone = std::env::join_paths([tools.bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
-    let out = Command::new("gh").args(["pr", "list"]).env("PATH", &alone).output().unwrap();
+    // GitHub's own computers have a gh among the system's programs, so this PATH holds only the one program the stand-in needs.
+    let dirname = ["/usr/bin/dirname", "/bin/dirname"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    std::os::unix::fs::symlink(dirname, root.join("home/dirname")).unwrap();
+    let alone = std::env::join_paths([tools.bin.clone(), root.join("home")]).unwrap();
+    let out = Command::new(tools.bin.join("gh")).args(["pr", "list"]).env("PATH", &alone).output().unwrap();
     assert_eq!(out.status.code(), Some(127), "{}", said(&out));
     let _ = std::fs::remove_dir_all(root);
 }
