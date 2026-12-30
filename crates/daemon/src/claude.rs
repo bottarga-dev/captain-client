@@ -4,7 +4,7 @@ use crate::{Result, now};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,8 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// The folders the person lets runs write in besides the usual ones. Nothing at all if the person switched the fence off.
+    pub fence: Option<&'a [PathBuf]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,7 +162,8 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         &connection,
         &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
-    let mut command = Command::new(job.program);
+    // Fenced in by the operating system where it can do that. `fence::missing` tells the person where it cannot.
+    let mut command = job.fence.and_then(|more| crate::fence::command(job.program, &crate::fence::writable(job.folder, more)).ok()).unwrap_or_else(|| Command::new(job.program));
     command
         .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--permission-prompts", "none"])
         .args(["--strict-mcp-config", "--allowedTools", "mcp__captain", "--mcp-config"])

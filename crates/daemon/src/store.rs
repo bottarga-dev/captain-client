@@ -21,12 +21,20 @@ pub struct Config {
     /// GitHub's program, which merges approved pull requests. Empty means `gh`.
     #[serde(default)]
     pub gh: Option<String>,
+    /// More folders that runs may write in, such as a tool's cache that Captain does not know.
+    pub writable: Vec<PathBuf>,
+    /// Runs are fenced in by the operating system. Set this to start them without the fence.
+    pub no_fence: bool,
 }
 
 impl Config {
     /// The working folder: the one the person chose, or `Captain` in their home folder.
     pub fn workspace(&self) -> PathBuf {
         self.folder.clone().or_else(|| std::env::home_dir().map(|home| home.join("Captain"))).unwrap_or_else(|| PathBuf::from("Captain"))
+    }
+    /// What a run's fence opens besides the usual folders, or nothing if runs start without a fence.
+    pub fn fence(&self) -> Option<Vec<PathBuf>> {
+        (!self.no_fence).then(|| self.writable.clone())
     }
 }
 
