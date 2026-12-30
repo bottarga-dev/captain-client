@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LOG: usize = 50_000_000;
+/// The file in a run's folder that names the agent's process while it runs.
+const LEFTOVER: &str = "pid";
 
 pub struct Job<'a> {
     pub program: &'a str,
@@ -40,6 +42,8 @@ pub enum Ended {
     /// The service had a problem that is not the issue's fault.
     Service(String),
     Failed(String),
+    /// Claude Code no longer has the conversation that was to go on.
+    Lost(String),
     TimedOut,
     Stopped,
 }
@@ -115,6 +119,7 @@ impl Story {
         let why = [self.text, last_error].into_iter().find(|t| !t.trim().is_empty()).unwrap_or_else(|| "Claude Code stopped without saying why".into());
         let why: String = why.trim().chars().take(1000).collect();
         match self.category.as_str() {
+            _ if why.contains("No conversation found") => Ended::Lost(why),
             _ if self.limited => Ended::Limit { until: self.limit_until.filter(|t| *t > now()) },
             "rate_limit" => Ended::Limit { until: self.limit_until.filter(|t| *t > now()) },
             "authentication_failed" | "billing_error" | "oauth_org_not_allowed" => Ended::Account(why),
@@ -180,6 +185,8 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().map_err(|e| format!("Claude Code did not start: {e}"))?;
+    // Written down at once, so that a Captain that is killed can find and stop this agent when it starts again.
+    let _ = std::fs::write(job.run_folder.join(LEFTOVER), format!("{} {}", child.id(), job.conversation));
 
     let mut stdin = child.stdin.take().ok_or("no input")?;
     let prompt = job.prompt.to_string();
@@ -234,6 +241,7 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
     }
     let status = end(&mut child, cut_short.is_some());
     let _ = std::fs::remove_file(&connection);
+    let _ = std::fs::remove_file(job.run_folder.join(LEFTOVER));
     if let Some(ended) = cut_short {
         return Ok(ended);
     }
@@ -273,9 +281,87 @@ fn signal(_: u32, _: bool, child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Stops the agent of a run that outlived the Captain which started it, as after a crash or a forced update.
+/// Two agents must never work in one copy with one conversation. Says whether there was one to stop.
+pub fn stop_leftover(run_folder: &Path) -> bool {
+    let note = run_folder.join(LEFTOVER);
+    let Ok(text) = std::fs::read_to_string(&note) else { return false };
+    // The credential of a run that is over is of no use lying around.
+    let _ = std::fs::remove_file(run_folder.join("captain-mcp.json"));
+    let mut parts = text.split_whitespace();
+    let found = match (parts.next().and_then(|p| p.parse::<u32>().ok()), parts.next()) {
+        (Some(group), Some(conversation)) if group > 1 => stop_group(group, conversation),
+        _ => false,
+    };
+    let _ = std::fs::remove_file(note);
+    found
+}
+
+#[cfg(unix)]
+fn stop_group(group: u32, conversation: &str) -> bool {
+    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,pgid=,command="]).output() else { return false };
+    if !ours(&String::from_utf8_lossy(&out.stdout), group, conversation) {
+        return false;
+    }
+    let kill = |signal| unsafe { libc::kill(-(group as i32), signal) };
+    // SAFETY: plain system calls. They fail harmlessly when the group is already gone.
+    kill(libc::SIGTERM);
+    let patience = Instant::now();
+    while kill(0) == 0 && patience.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    kill(libc::SIGKILL);
+    true
+}
+
+#[cfg(not(unix))]
+fn stop_group(_: u32, _: &str) -> bool {
+    false
+}
+
+/// Whether the process group in this list of `pid pgid command` lines is still the agent we started.
+/// A number is given to a new process only when no group uses it. So if the first process is alive it must
+/// carry our conversation, and if it is gone, whatever is left in its group are commands it started.
+#[cfg(any(unix, test))]
+fn ours(processes: &str, group: u32, conversation: &str) -> bool {
+    let rows: Vec<(u32, u32, &str)> = processes
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (pgid, command) = rest.trim_start().split_once(char::is_whitespace).unwrap_or((rest.trim(), ""));
+            Some((pid.parse().ok()?, pgid.parse().ok()?, command))
+        })
+        .collect();
+    match rows.iter().find(|(pid, _, _)| *pid == group) {
+        Some((_, pgid, command)) => *pgid == group && command.contains(conversation),
+        None => rows.iter().any(|(_, pgid, _)| *pgid == group),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_agent_is_stopped_after_a_crash() {
+        let list = "  1     1 /sbin/launchd\n  700   700 node claude -p --resume abc-123\n  701   700 sleep 60\n  800   800 vim notes\n  901   900 cargo build\n";
+        assert!(ours(list, 700, "abc-123"));
+        // The number now belongs to another program.
+        assert!(!ours(list, 800, "abc-123"));
+        assert!(!ours(list, 701, "abc-123"));
+        // Nothing is left.
+        assert!(!ours(list, 600, "abc-123"));
+        // The agent is gone, and a command it started is still there.
+        assert!(ours(list, 900, "abc-123"));
+    }
+
+    #[test]
+    fn a_conversation_that_is_gone_is_told_apart() {
+        assert_eq!(story(&[], false), Ended::Failed("last words".into()));
+        let mut gone = Story::default();
+        gone.hear(&json!({ "type": "system", "subtype": "init" }));
+        assert_eq!(gone.ending(false, "No conversation found with session ID: abc".into()), Ended::Lost("No conversation found with session ID: abc".into()));
+    }
 
     fn story(lines: &[Value], clean: bool) -> Ended {
         let mut story = Story::default();
