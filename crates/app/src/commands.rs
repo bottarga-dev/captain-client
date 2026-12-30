@@ -62,6 +62,9 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
     let status = captain.status.lock().unwrap().clone();
     let (mood, words) = summary::mood(&status, now());
     let choices = captain.choices.lock().unwrap().clone();
+    // Each lock is taken and let go in a statement of its own. Two locks of one mutex inside the literal below
+    // would wait on each other for ever, and this runs on the main thread.
+    let sign_in = captain.sign_in.lock().unwrap().clone();
     Ok(Look {
         mood,
         words,
@@ -71,8 +74,8 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
         quiet: choices.quiet.into_iter().collect(),
         address: choices.address,
-        signing_in: captain.sign_in.lock().unwrap().as_ref().map(|s| s.code.clone()),
-        sign_in_page: captain.sign_in.lock().unwrap().as_ref().map(|s| s.anywhere.clone()),
+        signing_in: sign_in.as_ref().map(|s| s.code.clone()),
+        sign_in_page: sign_in.map(|s| s.anywhere),
         sign_in_error: captain.sign_in_error.lock().unwrap().clone(),
         at_login: app.autolaunch().is_enabled().unwrap_or(false),
         claude: found_claude(config.claude.as_deref()),
