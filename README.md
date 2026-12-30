@@ -20,6 +20,27 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### The fence
+
+Every run, also captain, reviewer and release runs, is fenced in by the operating system. Whatever the run starts, a shell script, a Python or Node program, a Makefile, a script written first and started later, can write, delete and rename files only in:
+
+- the issue's own copy of the repo, and the repo it was made from, where the copy's commits are kept
+- the folders for temporary files (`/tmp`, `$TMPDIR`) and `/dev`
+- Claude Code's own folders (`~/.claude`, `~/.claude.json`) and, on a Mac, your keychain, where Claude Code keeps its sign-in
+- the folders build tools keep their downloads in, such as `~/.cargo`, `~/.npm`, `~/.cache`, `~/Library/Caches`, `~/.gradle`, `~/.m2` and `~/go`
+
+Everywhere else a write fails with "Operation not permitted": your home folder, your other repos, the copies of other issues, Captain's own folder. Reading, starting programs and the network are not fenced, so `git push`, `gh` and builds work as before.
+
+On a Mac the run is started through `sandbox-exec`. On Linux it gets Landlock rules, which need Linux 5.19 or newer and no extra program. `captain run` says so if this computer cannot fence runs in, and then starts them without. The list of folders is `writable` in `crates/daemon/src/fence.rs`.
+
+Three things to know:
+
+- A Mac puts no fence inside a fence. A tool that makes its own, such as `swift build`, Bazel or a browser started by a test, must be told to go without (`swift build --disable-sandbox`, `--no-sandbox`), or it fails with `sandbox_apply: Operation not permitted`.
+- `sudo` does not work inside the fence on either system.
+- The fence is about files. It does not stop a force push or a merge, which happen on GitHub: protect the default branch there with a branch rule.
+
+If a tool needs a folder that is not on the list, add it to `~/.captain/config.json` as `"writable": ["/a/folder"]`. `"no_fence": true` starts runs without the fence.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.
@@ -44,7 +65,7 @@ The app is not signed with an Apple Developer account yet, so the first time, ri
 
 ## Test it
 
-`cargo test --workspace` runs the unit tests. `scripts/check-app.sh` checks that the menu bar app still compiles for a Mac, from any computer.
+`cargo test --workspace` runs the unit tests, and starts real programs inside the fence to see that a delete outside a run's copy fails. `cargo test -p captain-daemon --test fence -- --ignored` does the same with the real Claude Code, signed in as you are. `scripts/check-app.sh` checks that the menu bar app still compiles for a Mac, from any computer.
 
 `tests/daemon.test.js` runs the real program against the real Captain server, a real git repo and a stand-in for Claude Code. It needs a checkout of the captain repo with `npm ci` and `npm run build:web` done in it:
 

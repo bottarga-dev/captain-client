@@ -114,3 +114,62 @@ fn ordinary_work_goes_on_inside_the_fence() {
     let _ = std::fs::remove_dir_all(workspace);
     let _ = std::fs::remove_dir_all(far);
 }
+
+/// The daemon's own way of starting a run, with a script standing in for Claude Code.
+#[test]
+fn the_daemon_starts_its_runs_inside_the_fence() {
+    use captain_daemon::claude::{self, Ended, Job, Stopper};
+    use std::os::unix::fs::PermissionsExt;
+    if !can_fence() {
+        return;
+    }
+    let root = outside("fence-run");
+    let (copy, other, agent) = (root.join("work/CAP-1"), root.join("other.txt"), root.join("agent.sh"));
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(&agent, format!("#!/bin/sh\ncat > prompt.txt\nrm -f '{}'\necho '{{\"type\":\"result\",\"is_error\":false,\"result\":\"done\"}}'\n", other.display())).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = |fence: Option<&[PathBuf]>| {
+        std::fs::write(&other, "kept").unwrap();
+        let job = Job { program: agent.to_str().unwrap(), use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: &uuid(), resume: false, prompt: "do it", limit: std::time::Duration::from_secs(30), fence };
+        claude::run(&job, &Stopper::default(), |_| {}).unwrap()
+    };
+    assert_eq!(start(Some(&[])), Ended::Finished("done".into()));
+    assert!(other.is_file(), "the fence kept the file");
+    assert_eq!(std::fs::read_to_string(copy.join("prompt.txt")).unwrap(), "do it");
+    // A folder the person opened in the configuration is open, and so is everything once the fence is switched off.
+    start(Some(std::slice::from_ref(&root)));
+    assert!(!other.exists());
+    start(None);
+    assert!(!other.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The real Claude Code inside the fence, with the sign-in of this computer. It uses a little of the subscription,
+/// so it runs only when asked: `cargo test -p captain-daemon --test fence -- --ignored`.
+#[test]
+#[ignore = "needs Claude Code, signed in"]
+fn claude_code_itself_works_inside_the_fence() {
+    if !can_fence() {
+        return;
+    }
+    let root = outside("fence-claude");
+    let (copy, other) = (root.join("work/CAP-1"), root.join("other.txt"));
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(&other, "kept").unwrap();
+    assert!(Command::new("git").arg("-C").arg(&copy).args(["init", "--quiet"]).status().unwrap().success());
+    // What an agent's day is made of: a file, a commit, a look at the processes, GitHub's program. And one delete outside.
+    let check = format!("echo made > made.txt\ngit add made.txt && git -c user.name=t -c user.email=t@example.com commit --quiet -m made\nps > ps.txt\ngh auth status > gh.txt 2>&1 || echo no-gh >> gh.txt\npython3 -c 'import os; os.remove(\"{}\")' 2> delete.txt\ntrue\n", other.display());
+    std::fs::write(copy.join("check.sh"), check).unwrap();
+    let mut claude = fence::command(&captain_daemon::claude::find(), &fence::writable(&copy, &[])).unwrap();
+    claude.args(["-p", "--output-format", "json", "--permission-mode", "auto", "Run the command `sh check.sh` once with the Bash tool, then answer with the one word done."]);
+    let out = claude.current_dir(&copy).env_remove("CLAUDECODE").env_remove("ANTHROPIC_API_KEY").output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    let read = |name: &str| std::fs::read_to_string(copy.join(name)).unwrap_or_default();
+    assert_eq!(read("made.txt").trim(), "made", "{said}");
+    assert!(Command::new("git").arg("-C").arg(&copy).args(["log", "--oneline"]).output().unwrap().stdout.len() > 5);
+    assert!(read("ps.txt").contains("PID"), "ps: {}", read("ps.txt"));
+    assert!(!read("gh.txt").contains("no-gh"), "gh: {}", read("gh.txt"));
+    assert!(read("delete.txt").contains("PermissionError") && other.is_file(), "delete: {}", read("delete.txt"));
+    let _ = std::fs::remove_dir_all(root);
+}
