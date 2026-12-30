@@ -1,4 +1,4 @@
-//! Captain in the menu bar: an icon that shows what the agents on this computer do, a small window under it, and notifications.
+//! Captain on a Mac: an app with a window and a Dock icon, an icon in the menu bar that shows what the agents on this computer do, and notifications.
 //! The work itself is `captain_daemon::engine`, the same as `captain run`. This file only shows it.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -13,7 +13,7 @@ use captain_daemon::now;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::AtomicBool;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
@@ -39,10 +39,8 @@ pub struct Captain {
     pub sign_in: Mutex<Option<captain_daemon::setup::SignIn>>,
     /// Why the last sign-in did not finish.
     pub sign_in_error: Mutex<Option<String>>,
-    /// A dialog of ours is open, so losing focus must not close the window.
+    /// A dialog of ours is open.
     pub busy: AtomicBool,
-    /// When the window was last hidden. A click on the icon first takes the focus away and then arrives.
-    pub hidden: AtomicI64,
 }
 
 impl Captain {
@@ -100,10 +98,12 @@ impl Watcher for Watch {
     }
 }
 
+/// Given by the login item, so that starting the Mac does not put a window on the screen.
+const QUIET: &str = "--quiet";
+
 pub fn show(app: &AppHandle) {
-    use tauri_plugin_positioner::{Position, WindowExt};
     let Some(window) = app.get_webview_window("main") else { return };
-    let _ = window.move_window_constrained(Position::TrayBottomCenter);
+    let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
     let _ = app.emit("shown", ());
@@ -111,9 +111,10 @@ pub fn show(app: &AppHandle) {
 
 fn toggle(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else { return };
-    if window.is_visible().unwrap_or(false) {
+    // A window behind others comes to the front. Only the one in front is put away.
+    if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) {
         let _ = window.hide();
-    } else if now() - app.state::<Captain>().hidden.load(Ordering::Relaxed) > 250 {
+    } else {
         show(app);
     }
 }
@@ -135,7 +136,6 @@ fn main() {
         sign_in: Mutex::new(None),
         sign_in_error: Mutex::new(None),
         busy: AtomicBool::new(false),
-        hidden: AtomicI64::new(0),
     };
 
     let app = tauri::Builder::default()
@@ -143,7 +143,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![QUIET])))
         .manage(captain)
         .invoke_handler(tauri::generate_handler![
             commands::look,
@@ -162,30 +162,23 @@ fn main() {
             commands::quit,
         ])
         .setup(|app| {
-            // No Dock icon and no place in the app switcher: Captain lives in the menu bar.
-            #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-
+            // A Mac app like any other: an icon in the Dock and the app switcher, and a window. The menu bar icon
+            // stays for a look at the agents. Started at login, Captain keeps its window closed.
+            let quiet = std::env::args().any(|a| a == QUIET);
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Captain")
                 .inner_size(412.0, 620.0)
                 .resizable(false)
-                .decorations(false)
-                .transparent(true)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .visible_on_all_workspaces(true)
-                .visible(false)
+                .center()
+                .visible(!quiet)
                 .build()?;
             let handle = app.handle().clone();
             window.on_window_event(move |event| {
-                if let WindowEvent::Focused(false) = event {
-                    let captain = handle.state::<Captain>();
-                    if !captain.busy.load(Ordering::Relaxed) {
-                        captain.hidden.store(now(), Ordering::Relaxed);
-                        if let Some(window) = handle.get_webview_window("main") {
-                            let _ = window.hide();
-                        }
+                // Closing the window puts it away. The agents go on, and the Dock or the menu bar icon brings it back.
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.hide();
                     }
                 }
             });
@@ -195,15 +188,6 @@ fn main() {
             let captain = handle.state::<Captain>();
             captain.wake(&handle);
             tray::refresh(&handle);
-            // Nothing to see until a team is connected, so the first start opens the window by itself.
-            if captain.engine.lock().unwrap().is_none() {
-                let later = handle.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(600));
-                    let shown = later.clone();
-                    let _ = later.run_on_main_thread(move || show(&shown));
-                });
-            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -211,12 +195,18 @@ fn main() {
 
     app.run(|app, event| {
         // Closing the window must not end the app, and ending the app must stop the agents first.
-        if let RunEvent::ExitRequested { api, code, .. } = event {
-            if code.is_none() {
-                api.prevent_exit();
-            } else {
-                app.state::<Captain>().stop();
+        match event {
+            RunEvent::ExitRequested { api, code, .. } => {
+                if code.is_none() {
+                    api.prevent_exit();
+                } else {
+                    app.state::<Captain>().stop();
+                }
             }
+            // A click on the Dock icon, or opening the app again while it runs.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => show(app),
+            _ => {}
         }
     });
 }
