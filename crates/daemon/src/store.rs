@@ -79,6 +79,21 @@ pub struct Run {
     pub note_seen: i64,
     pub nudged: bool,
     pub since: i64,
+    /// The commit the copy was made from.
+    #[serde(default)]
+    pub base: String,
+    /// Which of this computer's workers has the run, counted from 1.
+    #[serde(default)]
+    pub worker: usize,
+    /// Captain's trail has the worker and the working copy of this run.
+    #[serde(default)]
+    pub told: bool,
+    /// The commit the issue's branch stood at on GitHub when this computer last looked.
+    #[serde(default)]
+    pub pushed: String,
+    /// Pushes that Captain's trail does not have yet, oldest first.
+    #[serde(default)]
+    pub unsent: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +129,11 @@ impl Home {
         make_private_folder(&folder)?;
         Ok(folder)
     }
+    /// The folder of a run as Captain's trail may name it, with `~` for the home folder.
+    /// None for the usual place, which Captain works out itself, and for a place the trail does not take.
+    pub fn trail_folder(&self, session: &str) -> Option<String> {
+        trail_folder(&self.0, std::env::home_dir().as_deref(), session)
+    }
     /// Only one daemon may work from this folder. The lock ends with the process, also after a crash.
     pub fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
@@ -123,6 +143,12 @@ impl Home {
         file.try_lock().map_err(|_| "Captain is already running on this computer".to_string())?;
         Ok(file)
     }
+}
+
+fn trail_folder(captain: &Path, home: Option<&Path>, session: &str) -> Option<String> {
+    let inside = captain.join("runs").join(session);
+    let named = format!("~/{}", inside.strip_prefix(home?).ok()?.to_str()?);
+    (named.starts_with("~/.captain/runs/") && !named.contains("..") && named != format!("~/.captain/runs/{session}")).then_some(named)
 }
 
 fn make_private_folder(folder: &Path) -> Result<()> {
@@ -156,4 +182,21 @@ pub fn write<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
         .and_then(|mut f| f.write_all(&text).and_then(|_| f.sync_all()))
         .and_then(|_| fs::rename(&draft, path))
         .map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_trail_is_told_only_a_folder_it_takes() {
+        let home = Path::new("/Users/ada");
+        let named = |captain: &str| trail_folder(Path::new(captain), Some(home), "s1");
+        // The usual place is left out: Captain names it from the run.
+        assert_eq!(named("/Users/ada/.captain"), None);
+        assert_eq!(named("/Users/ada/.captain/runs/second"), Some("~/.captain/runs/second/runs/s1".into()));
+        // Anywhere else would be refused, and the home folder's real name is never sent.
+        assert_eq!(named("/Users/ada/elsewhere"), None);
+        assert_eq!(named("/tmp/captain"), None);
+    }
 }

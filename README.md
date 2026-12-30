@@ -20,6 +20,16 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### What the trail gets
+
+Every issue has a trail on its page in Captain, one short entry per step. The daemon adds the facts only this computer has, with `report_step` and `merge_result`:
+
+- when the copy for a run exists: which worker has the run, the branch, and the commit the copy was made from;
+- each push of the run's branch that it sees. Agents push with plain git, so the daemon asks GitHub where `captain/<issue>` stands every 20 seconds while a run has commits that are not there, and once more when a turn ends. Several pushes within those seconds are listed as one, the last;
+- after a merge by the reviewer's computer: the commit the merge made and the branch it went into, read with `gh pr view <number> --json mergeCommit,baseRefName`. A squash makes a new commit, so this is not the reviewed one.
+
+Only these short facts are sent. A run's full output stays in `~/.captain/runs/<run>` on this computer. What cannot be sent because Captain is unreachable is sent with a later report, and Captain lists a fact once however often it is told.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.
