@@ -18,6 +18,10 @@ You do not choose repos. Agents work in one folder, `~/Captain` unless you pick 
 
 To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries git's own sign-in for https, then the sign-in of GitHub's program `gh`, then an SSH key. If GitHub refuses a repo, nothing is fetched: the app and the Machines page say which repo was refused and to run `gh auth login`, Captain stops giving this computer issues of that repo (other computers still get them, and the issue is not counted as failed), and the daemon asks GitHub again every ten minutes. If you already have a checkout you want used instead, `captain repo add <folder>` still works.
 
+### Near the subscription limit
+
+Claude Code tells in every run what share of the subscription's 5-hour and weekly limits is used. When a share reaches 85%, the daemon starts no new work, so that the agents already running can finish instead of all stopping at the limit. The app and the Machines page then say "Holding new work, near the limit" and when work goes on, which is when that limit resets. Choose another share with `captain hold <percent>` or in the app's Settings. Until a run has reported a share, for example with an older Claude Code, nothing is held.
+
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
 ### Captains and the reviewer

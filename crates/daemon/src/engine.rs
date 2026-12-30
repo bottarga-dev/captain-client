@@ -377,7 +377,11 @@ impl Engine {
         if let Some(hold) = hold.clone().filter(|_| !self.held && self.paused_until.is_none()) {
             self.watcher.notice(Notice::NearLimit(hold));
         }
-        self.held = hold.is_some();
+        if self.held != hold.is_some() {
+            // Said to Captain at once, so that the Machines page shows it and no issue is offered here meanwhile.
+            self.held = hold.is_some();
+            self.all_due();
+        }
         for i in 0..self.teams.len() {
             if self.teams[i].removed || self.teams[i].due > Instant::now() {
                 continue;

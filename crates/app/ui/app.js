@@ -16,7 +16,7 @@ const NOTICES = [
   ["question", "An agent has a question", "It waits until you answer"],
   ["failed", "An agent stopped", "It could not finish an issue"],
   ["handed_over", "Work is ready for review", "An agent handed an issue over"],
-  ["limit", "Subscription limit reached", "Work pauses until it resets"],
+  ["limit", "Subscription limit near or reached", "New work waits until it resets"],
   ["problem", "Captain has a problem", "Such as Claude Code not being signed in"],
 ];
 
@@ -83,6 +83,12 @@ function clock(at) {
   return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+// A time that can be days away, as the weekly limit's is: "14:05", or "Friday at 14:05" when it is not today.
+function when(at) {
+  const day = new Date(at);
+  return day.toDateString() === new Date().toDateString() ? clock(at) : day.toLocaleDateString([], { weekday: "long" }) + " at " + clock(at);
+}
+
 async function ask(command, args) {
   if (busy) return;
   busy = true; error = ""; draw();
@@ -140,6 +146,7 @@ function home() {
   const queued = s.waiting.filter((r) => !r.asking);
   const offline = s.teams.length > 0 && !s.teams.some((t) => t.online);
   const limit = !s.paused && s.paused_until;
+  const holding = !s.paused && !limit && s.holding;
   const out = [head(btn(s.paused ? "Resume" : "Pause", () => pause(!s.paused)))];
 
   if (look.trouble) out.push(el("div", { class: "band bad wrap" }, look.trouble));
@@ -154,6 +161,12 @@ function home() {
       mine && btn(none ? "Open the board" : "Open Captain", () => open(mine, "board"))));
   }
   if (s.paused) out.push(el("div", { class: "band" }, s.running.length ? "Paused. Agents finish what they are doing, then take nothing new." : "Paused. Nothing new is taken."));
+  if (holding) {
+    out.push(el("div", { class: "band row" },
+      el("span", { class: "grow wrap" }, el("b", null, "Holding new work, near the limit. "),
+        "The " + holding.window + " is " + holding.percent + "% used" + (s.running.length ? ", so running agents can finish" : "") + ". New work starts by itself at " + when(holding.until) + "."),
+      btn("Check again now", retry)));
+  }
   if (asking.length) {
     out.push(el("button", { class: "need", on: { click: () => open(teamOf(asking[0]), "needs-me") } },
       el("span", { class: "grow cut" }, asking.length === 1 ? asking[0].issue + " has a question for you" : asking.length + " questions need you"),
@@ -178,8 +191,8 @@ function home() {
     const bar = el("div", { class: "bar" }, Array.from({ length: Math.max(s.workers, s.running.length, 1) }, (_, n) => el("i", { class: n < s.running.length ? "on" : "" })));
     scroll.append(sec(
       el("div", { class: "label" }, s.running.length + " of " + s.workers + (s.workers === 1 ? " worker busy" : " workers busy")),
-      bar, used(s.usage), running,
-      !running.length && el("div", { class: "empty" }, s.problem || (s.paused ? "" : "Agents start by themselves when an issue is ready for them."))));
+      bar, used(s.usage), shares(s.limits), running,
+      !running.length && el("div", { class: "empty" }, s.problem || (s.paused || holding ? "" : "Agents start by themselves when an issue is ready for them."))));
     if (s.problem && running.length) scroll.append(sec(el("div", { class: "label" }, "Something is wrong"), sub(s.problem, "wrap")));
     if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
       queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
@@ -274,6 +287,10 @@ function settings() {
           btn("Remove", () => ask("remove_repo", { name: r.name }))))),
       sec(el("div", { class: "name" }, "Show a notification when"),
         NOTICES.map(([kind, label, hint]) => toggle(label, hint, !look.quiet.includes(kind), () => ask("notify", { kind, on: look.quiet.includes(kind) })))),
+      sec(el("div", null, el("div", { class: "name" }, "Near the subscription limit"),
+          sub("When this share of the Claude subscription's 5-hour or weekly limit is used, Captain starts no new work, so that running agents can finish. Work starts again when the limit resets.", "wrap")),
+        el("div", { class: "row", style: { gap: "6px", "flex-wrap": "wrap" } }, [70, 75, 80, 85, 90, 95].map((p) => btn(p + "%", () => ask("hold_at", { percent: p }), p === look.hold_at ? "pri" : ""))),
+        ![70, 75, 80, 85, 90, 95].includes(look.hold_at) && sub("Now " + look.hold_at + "%, set with captain hold.", "wrap")),
       sec(el("div", { class: "name" }, "On this computer"),
         toggle("Open Captain when I log in", "Agents are ready as soon as the computer is", look.at_login, () => ask("at_login", { on: !look.at_login })),
         sub("The number of workers is set on the Machines page of the website.", "wrap")),
@@ -309,8 +326,14 @@ listen("shown", refresh);
 setInterval(() => { if (look && !busy && document.activeElement?.tagName !== "INPUT") draw(); }, 30000);
 refresh();
 
-// Tokens the Claude subscription used on this computer. Claude does not tell the plan's limit, so this is a count, not a share.
+// Tokens the Claude subscription used on this computer, counted from Claude Code's logs. The share of the limit is shown beside it once a run has reported it.
 function short(n) { return n < 1000 ? String(n) : n < 1e6 ? Math.floor(n / 1000) + "k" : (n / 1e6).toFixed(1) + "M"; }
 function used(usage) {
   return usage && usage.week > 0 && sub("Claude used " + short(usage.five_hours) + " tokens in the last 5 hours, " + short(usage.week) + " this week", "wrap");
+}
+// The share of each limit that is used, as Claude Code reported it in the last run.
+function shares(limits) {
+  const name = (w) => w.name === "five_hour" ? "5-hour limit" : w.name === "seven_day" ? "weekly limit" : w.name.replace("seven_day_", "weekly ").replaceAll("_", " ") + " limit";
+  const live = (limits || []).filter((w) => w.resets_at > Date.now());
+  return live.length > 0 && sub(live.map((w) => Math.round(w.share * 100) + "% of the " + name(w) + " used").join(", "), "wrap");
 }

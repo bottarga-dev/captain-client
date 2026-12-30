@@ -155,6 +155,15 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await until("it goes on after a restart", async () => (await status(again)) === "in_review");
   assert.equal(pushed(again), "continued");
 
+  // Near the limit no new work starts, the running agent finishes, and work goes on by itself when the limit starts again.
+  const near = await add("Near");
+  await until("the machine holds new work", async () => (await machine()).problem === "Holding new work, near the limit");
+  const held = await add("Easy");
+  await until("the running agent finishes", async () => (await status(near)) === "in_review");
+  if ((await machine()).problem) assert.equal(await status(held), "todo");
+  await until("work goes on by itself", async () => (await status(held)) === "in_review");
+  assert.equal((await machine()).problem, null);
+
   // A plan limit gives the issue back without blaming it, and the machine waits.
   const limit = await add("Limit");
   await until("the machine pauses", async () => (await machine()).paused_until > Date.now());
