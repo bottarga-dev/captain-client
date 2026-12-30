@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Stands in for Claude Code. It takes the same arguments, prints the same kind of lines and uses the
 // real Captain tools. What it does depends on the title of the issue.
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -48,9 +48,23 @@ if (prompt.startsWith("You plan the release")) {
 }
 const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
 
+// Like Claude Code, it asks the hooks in its settings before a tool call goes through. A hook that exits with 2
+// stops the call and its words go to the agent. A hook can also end the turn.
+const settings = args.includes("--settings") ? JSON.parse(readFileSync(after("--settings"), "utf8")) : {};
+const stopped = (name) => {
+  for (const hook of (settings.hooks?.PreToolUse ?? []).filter((h) => h.matcher === name).flatMap((h) => h.hooks)) {
+    const ran = spawnSync(hook.command, { shell: true, input: JSON.stringify({ tool_name: name }), encoding: "utf8", timeout: hook.timeout * 1000 });
+    if (ran.status === 2) return ran.stderr;
+    if (ran.status === 0 && ran.stdout.trim() && JSON.parse(ran.stdout).continue === false) end("Stopped by a hook");
+  }
+};
+
+// Hands the work in. If a hook stops that, gives back what the hook said.
 const finish = async (summary) => {
   writeFileSync("work.txt", summary);
   execSync(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`);
+  const why = stopped("mcp__captain__finish_issue");
+  if (why) return why;
   await tool("finish_issue", { summary });
   end("Done");
 };
@@ -63,6 +77,14 @@ if (title === "Ask") {
   await tool("ask_human", { question: "Red or blue?" });
   end("Waiting");
 }
+// Its first work fails the repo's tests. It reads why, and fixes it.
+if (title === "Fixable") {
+  const why = await finish("broken at first");
+  if (!why.includes("try 1 of 3") || !why.includes("found a broken line")) throw new Error(`The agent was not told why: ${why}`);
+  await finish("fixed");
+}
+// It never gets the tests to pass, however often it changes the work.
+if (title === "Hopeless") for (let i = 1; i < 10; i++) await finish(`broken ${i} ${Date.now()}`);
 if (title === "Forgetful") resumed ? await finish("reminded") : end("I think I am done");
 if (title === "Slow") resumed ? await finish("continued") : await new Promise((r) => setTimeout(r, 60_000));
 if (title === "Limit") {

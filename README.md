@@ -20,6 +20,18 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### Tests before review
+
+A repo can say how it is tested, in a file named `.captain.json` at its top:
+
+```
+{ "tests": { "command": "cargo test --workspace", "attempts": 3, "minutes": 15 } }
+```
+
+When an agent hands its work in, the daemon first runs that command in the agent's copy of the repo, in your login shell. If the tests pass, the work goes on to review. If they fail, or take longer than `minutes`, the hand-in is stopped and the same agent gets the output to fix the cause. After `attempts` failed tries (3 unless the file says otherwise) the agent is stopped and the issue goes back as failed, with the last output in its note, for a person to look at. Each result is written on the issue.
+
+The file is read when the run starts, so an agent cannot switch its own check off. The failed tries are counted in a file per issue, so stopping Captain does not start the count again; the count ends when the tests pass, or when a person lets agents try again. A repo without the file, or without a command in it, is not tested, and the issue says so.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.
