@@ -19,8 +19,8 @@ pub struct Job<'a> {
     /// Where the log and the connection file go.
     pub run_folder: &'a Path,
     pub url: &'a str,
-    /// A captain run, which gets the captain's tools instead of a worker's.
-    pub captain: bool,
+    /// The tools to ask Captain for: empty for a worker, or `captain` or `reviewer` for those runs.
+    pub tools: &'a str,
     /// Good for this one issue only.
     pub credential: &'a str,
     pub conversation: &'a str,
@@ -158,7 +158,7 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
     let connection = job.run_folder.join("captain-mcp.json");
     crate::store::write(
         &connection,
-        &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.captain { "?as=captain" } else { "" }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
+        &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
     let mut command = Command::new(job.program);
     command

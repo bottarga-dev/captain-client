@@ -3,7 +3,8 @@
 //   CAPTAIN_SERVER=../captain node --test tests/*.test.js
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,7 +49,11 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   assert.match(captain(["connect", SITE], token), /Connected to Drive as laptop/);
   captain(["repo", "add", clone, "--name", "acme/web"]);
   const config = join(home, "config.json");
-  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude }));
+  // A stand-in for GitHub's program, which writes down what it was asked to merge.
+  const gh = join(box, "gh"), merged = join(box, "merged.txt");
+  writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${merged}"\n`);
+  chmodSync(gh, 0o755);
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude, gh }));
 
   const add = async (title) => (await call("save_issue", { title, status: "todo" })).number;
   const until = async (what, check) => {
@@ -90,6 +95,27 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   assert.deepEqual((await placed()).map((i) => i.title), ["Three", "Two", "One"]);
   assert.equal((await placed())[0].position_reason, "Newest first: Three");
   assert.equal((await call("get_team")).projects[0].captains.backlog.last_note, "Reversed Backlog");
+
+  // A reviewer reads a finished pull request in its own copy, and its machine merges the commit it approved.
+  // GitHub tells Captain about pull requests and checks, signed with the secret the local server uses.
+  const github = async (event, payload) => {
+    const body = JSON.stringify({ repository: { id: 1, full_name: "acme/web" }, ...payload });
+    const signature = "sha256=" + createHmac("sha256", "dev").update(body).digest("hex");
+    const r = await fetch(`${SITE}/api/github/webhook`, { method: "POST", headers: { "content-type": "application/json", "x-github-event": event, "x-hub-signature-256": signature }, body });
+    assert.equal(r.status, 200);
+  };
+  await call("set_reviewer", { project, machine: agent.id });
+  await call("update_project", { id: project, approvals: { done: false } });
+  const reviewed = await add("Easy");
+  await until("the work is handed in", async () => (await status(reviewed)) === "in_review");
+  const head = git("-C", origin, "rev-parse", `captain/DR-${reviewed}`);
+  await github("pull_request", { action: "opened", pull_request: { number: 21, html_url: "https://github.com/acme/web/pull/21", title: `DR-${reviewed} Easy`, body: "", state: "open", draft: false, merged: false, head: { ref: `captain/DR-${reviewed}`, sha: head }, user: { id: 424242, login: "bot" } } });
+  await github("check_suite", { check_suite: { head_sha: head, status: "completed", conclusion: "success", app: { id: 5 } } });
+  await until("the reviewer approves and its machine merges", async () => (await status(reviewed)) === "done");
+  assert.equal(readFileSync(merged, "utf8").trim(), `pr merge 21 --repo acme/web --squash --match-head-commit ${head}`);
+  const review = (await call("get_issue", { issue: reviewed })).review;
+  assert.deepEqual([review.verdict, review.notes, review.merge], ["approve", `Read ${head.slice(0, 7)}: easy`, "done"]);
+  await until("the reviewer's copy is removed", () => copies().length === 0);
 
   // Taking an issue back stops its agent.
   const slow = await add("Slow");

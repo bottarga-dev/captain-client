@@ -4,10 +4,11 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, now, uuid};
+use crate::{Result, git, merge, now, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,7 @@ pub enum Event {
     Wake(String),
     Doing { session: String, words: String },
     Ended { session: String, how: Ended },
+    Merged { team: String, issue: String, outcome: merge::Outcome },
     Pause(bool),
     /// The settings on disk changed: repos, or a team was added.
     Reload,
@@ -97,6 +99,14 @@ struct Team {
     due: Instant,
 }
 
+/// A short run that is not work on an issue.
+struct Side {
+    team: String,
+    what: String,
+    /// For a review: the repo and the copy of it that the reviewer reads.
+    copy: Option<(PathBuf, PathBuf)>,
+}
+
 /// The process of one run.
 struct Active {
     stopper: Stopper,
@@ -110,8 +120,10 @@ struct Engine {
     teams: Vec<Team>,
     runs: Vec<Run>,
     active: HashMap<String, Active>,
-    /// Captain runs in progress, by run: the team, and what the run orders.
-    captains: HashMap<String, (String, String)>,
+    /// Captain and reviewer runs in progress, by run.
+    sides: HashMap<String, Side>,
+    /// Merges under way, as team and issue, so that none is started twice.
+    merging: HashSet<(String, String)>,
     /// Runs whose conversation can go on, once a worker is free.
     resume: Vec<String>,
     events: Sender<Event>,
@@ -160,7 +172,8 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         teams,
         runs,
         active: HashMap::new(),
-        captains: HashMap::new(),
+        sides: HashMap::new(),
+        merging: HashSet::new(),
         resume: vec![],
         events: events.clone(),
         paused: false,
@@ -257,6 +270,12 @@ impl Engine {
                 }
             }
             Event::Ended { session, how } => self.ended(&session, how),
+            Event::Merged { team, issue, outcome } => {
+                if let Some(t) = self.teams.iter().find(|t| t.connection.team() == team) {
+                    let _ = t.client.call("merge_result", json!({ "issue": issue, "ok": outcome.ok, "again": outcome.again, "note": outcome.note }), None);
+                }
+                self.merging.remove(&(team, issue));
+            }
             Event::Pause(paused) => {
                 self.paused = paused;
                 self.all_due();
@@ -380,8 +399,16 @@ impl Engine {
                 self.resume.push(run.session.clone());
             }
         }
-        if answer["captain_run"].is_object() && !self.paused && self.paused_until.is_none() {
-            self.order_column(i, &answer["captain_run"]);
+        if !self.paused && self.paused_until.is_none() {
+            if answer["captain_run"].is_object() {
+                self.order_column(i, &answer["captain_run"]);
+            }
+            if answer["review_run"].is_object() {
+                self.review(i, &answer["review_run"]);
+            }
+        }
+        for due in answer["merges"].as_array().cloned().unwrap_or_default() {
+            self.merge(i, &due);
         }
         for theirs in &sessions {
             let session = theirs["id"].as_str().unwrap_or_default();
@@ -469,33 +496,65 @@ impl Engine {
         self.go_on(&session);
     }
 
-    /// Starts or continues the conversation of a run.
     /// A captain run: a short conversation that reads one column and saves its order. It takes a worker while it lasts.
     fn order_column(&mut self, i: usize, run: &Value) {
         let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
-        let (id, token, what) = (text("run"), text("token"), format!("Ordering {} in {}", text("column"), text("project")));
-        let team = &self.teams[i];
-        let (url, team_id) = (team.connection.url.clone(), team.connection.team().to_string());
-        let Ok(folder) = self.home.run_folder(&id) else { return };
         let prompt = format!(
             "You are the captain of the {} column of the project {}. Call get_column. Decide what should be done first: urgent work, then what unblocks other issues, then higher priority, then older issues. An issue that failed several times goes later. Then call set_order once with every issue, most important first, each with a short reason that a person will read on the board. Then stop. Do nothing else.",
             text("column"),
             text("project")
         );
+        let Ok(folder) = self.home.run_folder(&text("run")) else { return };
+        let side = Side { team: self.teams[i].connection.team().to_string(), what: format!("Ordering {} in {}", text("column"), text("project")), copy: None };
+        self.side_run(i, run, side, prompt, folder);
+    }
+
+    /// A reviewer run: a fresh conversation that reads one pull request in its own copy of the repo and saves a verdict.
+    fn review(&mut self, i: usize, run: &Value) {
+        let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
+        let (id, repo, issue) = (text("run"), text("repo"), text("issue"));
+        let local = self.config.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&repo)).cloned();
+        let folder = self.home.0.join("work").join(repo.replace('/', "-")).join(format!("review-{}", id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>()));
+        let ready = match &local {
+            Some(local) => git::review_copy(&local.path, &folder, &text("branch"), &text("head")),
+            None => Err(format!("The repo {repo} is not set up on this computer")),
+        };
+        if let Err(why) = ready {
+            let _ = self.teams[i].client.call("review_run_ended", json!({ "run": id, "note": why }), None);
+            self.teams[i].status.problem = Some(why);
+            return;
+        }
+        let main = self.teams[i].branches.get(&repo.to_lowercase()).cloned().unwrap_or_else(|| "main".into());
+        let prompt = format!(
+            "You are the reviewer of pull request #{} in {}, which should finish the issue {issue}: {}. Call get_review to read the issue and what the agent said it did. This folder holds the pull request's commit. See the change with `git diff origin/{main}...HEAD`, read the code around it, and run the project's tests if that takes a few minutes at most. Judge three things: does it do what the issue asks, is it correct, and is it safe to merge. Do not change, commit or push anything, and do not merge. Then call save_review once: approve, or send_back with notes that tell the next agent exactly what to fix. Then stop.",
+            run["number"],
+            repo,
+            text("title")
+        );
+        let side = Side { team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.map(|l| (l.path, folder.clone())) };
+        self.side_run(i, run, side, prompt, folder);
+    }
+
+    fn side_run(&mut self, i: usize, run: &Value, side: Side, prompt: String, folder: PathBuf) {
+        let (tools, doing) = if side.copy.is_some() { ("reviewer", "Reading the change") } else { ("captain", "Reading the column") };
+        let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
+        let (id, token) = (text("run"), text("token"));
+        let (url, team_id) = (self.teams[i].connection.url.clone(), side.team.clone());
+        let Ok(run_folder) = self.home.run_folder(&id) else { return };
         let stopper = Stopper::default();
-        self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: "Reading the column".into(), since: now() });
-        self.captains.insert(id.clone(), (team_id.clone(), what));
+        self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: doing.into(), since: now() });
+        self.sides.insert(id.clone(), side);
         let events = self.events.clone();
         let (program, use_api_key) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key);
-        let limit = self.limit.min(Duration::from_secs(10 * 60));
+        let limit = self.limit.min(Duration::from_secs(if tools == "captain" { 10 } else { 25 } * 60));
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
                 use_api_key,
                 folder: &folder,
-                run_folder: &folder,
+                run_folder: &run_folder,
                 url: &url,
-                captain: true,
+                tools,
                 credential: &format!("captain_{team_id}_{token}"),
                 conversation: &crate::uuid(),
                 resume: false,
@@ -509,8 +568,23 @@ impl Engine {
         });
     }
 
-    /// The order is saved by the run itself. This tells Captain the run is over, so a run that died is tried again later.
-    fn captain_ended(&mut self, run: &str, team: &str, how: Ended) {
+    /// Merges one approved pull request, at the commit that was reviewed. It runs beside the workers and takes none.
+    fn merge(&mut self, i: usize, due: &Value) {
+        let text = |key: &str| due[key].as_str().unwrap_or_default().to_string();
+        let (team, issue, repo, head) = (self.teams[i].connection.team().to_string(), text("issue"), text("repo"), text("head"));
+        let Some(number) = due["number"].as_i64() else { return };
+        if !self.merging.insert((team.clone(), issue.clone())) {
+            return;
+        }
+        let (events, program) = (self.events.clone(), self.config.gh.clone().unwrap_or_else(merge::find));
+        std::thread::spawn(move || {
+            let outcome = merge::merge(&program, &repo, number, &head);
+            let _ = events.send(Event::Merged { team, issue, outcome });
+        });
+    }
+
+    /// The order or verdict is saved by the run itself. This tells Captain the run is over, so a run that died is tried again later.
+    fn side_ended(&mut self, run: &str, side: Side, how: Ended) {
         let note = match how {
             Ended::Finished(_) => None,
             Ended::Limit { until } => {
@@ -529,11 +603,16 @@ impl Engine {
             Ended::TimedOut => Some("The run took too long".into()),
             Ended::Stopped => Some("The computer stopped the run".into()),
         };
-        if let Some(team) = self.teams.iter().find(|t| t.connection.team() == team) {
-            let _ = team.client.call("captain_run_ended", json!({ "run": run, "note": note }), None);
+        let ended = if side.copy.is_some() { "review_run_ended" } else { "captain_run_ended" };
+        if let Some((repo, folder)) = &side.copy {
+            git::remove_review_copy(repo, folder);
+        }
+        if let Some(team) = self.teams.iter().find(|t| t.connection.team() == side.team) {
+            let _ = team.client.call(ended, json!({ "run": run, "note": note }), None);
         }
     }
 
+    /// Starts or continues the conversation of a run.
     fn go_on(&mut self, session: &str) {
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let Some(team) = self.teams.iter().find(|t| t.connection.team() == self.runs[at].team) else { return };
@@ -582,7 +661,7 @@ impl Engine {
                 folder: &run.folder,
                 run_folder: &run_folder,
                 url: &url,
-                captain: false,
+                tools: "",
                 credential: &format!("captain_{}_{}", run.team, run.claim_token),
                 conversation: &run.conversation,
                 resume: run.started,
@@ -602,8 +681,8 @@ impl Engine {
     fn ended(&mut self, session: &str, how: Ended) {
         self.active.remove(session);
         self.all_due();
-        if let Some((team, _)) = self.captains.remove(session) {
-            return self.captain_ended(session, &team, how);
+        if let Some(side) = self.sides.remove(session) {
+            return self.side_ended(session, side, how);
         }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let run = self.runs[at].clone();
@@ -726,9 +805,9 @@ impl Engine {
                 .iter()
                 .filter(|r| self.active.contains_key(&r.session))
                 .map(view)
-                .chain(self.captains.iter().filter_map(|(run, (_, what))| {
+                .chain(self.sides.iter().filter_map(|(run, side)| {
                     let active = self.active.get(run)?;
-                    Some(RunStatus { issue: "Captain".into(), title: what.clone(), repo: String::new(), since: active.since, doing: active.doing.clone(), site: String::new(), asking: false })
+                    Some(RunStatus { issue: if side.copy.is_some() { "Reviewer" } else { "Captain" }.into(), title: side.what.clone(), repo: String::new(), since: active.since, doing: active.doing.clone(), site: String::new(), asking: false })
                 }))
                 .collect(),
             waiting: self.runs.iter().filter(|r| !self.active.contains_key(&r.session)).map(view).collect(),

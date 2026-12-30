@@ -31,6 +31,14 @@ if (prompt.startsWith("You are the captain")) {
   await tool("set_order", { order, note: `Reversed ${column.column}` });
   end("Ordered");
 }
+// A reviewer run: it reads the change in the copy it was started in, and approves what it can read.
+if (prompt.startsWith("You are the reviewer")) {
+  if (!url.endsWith("?as=reviewer")) throw new Error("A reviewer must ask for the reviewer's tools");
+  const review = await tool("get_review", {});
+  const found = readFileSync("work.txt", "utf8");
+  await tool("save_review", found === "easy" ? { verdict: "approve", notes: `Read ${review.pull_request.commit.slice(0, 7)}: ${found}` } : { verdict: "send_back", notes: `Expected easy, found ${found}` });
+  end("Reviewed");
+}
 const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
 
 const finish = async (summary) => {

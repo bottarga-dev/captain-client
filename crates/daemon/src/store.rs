@@ -15,6 +15,9 @@ pub struct Config {
     pub claude: Option<String>,
     /// Runs use your subscription. Set this to use the API key in your environment instead.
     pub use_api_key: bool,
+    /// GitHub's program, which merges approved pull requests. Empty means `gh`.
+    #[serde(default)]
+    pub gh: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
