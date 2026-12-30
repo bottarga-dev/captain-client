@@ -1,0 +1,190 @@
+//! What the window can ask for. Nothing here takes a file path or a web address from the page and uses it as given.
+
+use crate::{Captain, tray};
+use captain_daemon::engine::{Event, Status};
+use captain_daemon::summary::{self, Kind, Mood};
+use captain_daemon::{claude, now, setup, store};
+use serde::Serialize;
+use std::sync::atomic::Ordering;
+use tauri::{AppHandle, State};
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_dialog::DialogExt as _;
+use tauri_plugin_opener::OpenerExt as _;
+
+type Answer<T> = Result<T, String>;
+
+#[derive(Serialize)]
+pub struct Team {
+    id: String,
+    name: String,
+    site: String,
+    machine: String,
+}
+
+#[derive(Serialize)]
+pub struct Repo {
+    name: String,
+    folder: String,
+}
+
+/// Everything the window shows.
+#[derive(Serialize)]
+pub struct Look {
+    status: Status,
+    mood: Mood,
+    words: String,
+    teams: Vec<Team>,
+    repos: Vec<Repo>,
+    quiet: Vec<Kind>,
+    address: Option<String>,
+    at_login: bool,
+    /// Claude Code was found on this computer.
+    claude: bool,
+    trouble: Option<String>,
+    version: &'static str,
+    now: i64,
+}
+
+fn found_claude(configured: Option<&str>) -> bool {
+    let program = configured.map(str::to_string).unwrap_or_else(claude::find);
+    let path = std::path::Path::new(&program);
+    path.is_file() || std::env::var_os("PATH").is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| dir.join(&program).is_file()))
+}
+
+fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
+    let config = captain.home.config()?;
+    let status = captain.status.lock().unwrap().clone();
+    let (mood, words) = summary::mood(&status, now());
+    let choices = captain.choices.lock().unwrap().clone();
+    Ok(Look {
+        mood,
+        words,
+        status,
+        teams: config.teams.iter().map(|t| Team { id: t.team().into(), name: t.name.clone(), site: format!("{}/t/{}", t.url, t.slug), machine: t.machine.clone() }).collect(),
+        repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
+        quiet: choices.quiet.into_iter().collect(),
+        address: choices.address,
+        at_login: app.autolaunch().is_enabled().unwrap_or(false),
+        claude: found_claude(config.claude.as_deref()),
+        trouble: captain.trouble.lock().unwrap().clone(),
+        version: env!("CARGO_PKG_VERSION"),
+        now: now(),
+    })
+}
+
+fn keep(captain: &Captain) -> Answer<()> {
+    store::write(&captain.choices_file(), &*captain.choices.lock().unwrap())
+}
+
+#[tauri::command]
+pub fn look(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    see(&app, &captain)
+}
+
+/// The token comes from the Machines page of the website. It is checked there before anything is kept.
+#[tauri::command(async)]
+pub fn connect(app: AppHandle, captain: State<Captain>, address: String, token: String) -> Answer<Look> {
+    let (connection, _) = setup::connect(&captain.home, &address, &token)?;
+    captain.choices.lock().unwrap().address = Some(connection.url);
+    keep(&captain)?;
+    captain.wake(&app);
+    captain.tell(Event::Reload);
+    tray::refresh(&app);
+    see(&app, &captain)
+}
+
+/// Stops the agents for a moment, hands this team's issues back and forgets the team.
+#[tauri::command(async)]
+pub fn disconnect(app: AppHandle, captain: State<Captain>, team: String) -> Answer<Look> {
+    captain.stop();
+    let done = setup::disconnect(&captain.home, &team);
+    captain.wake(&app);
+    tray::refresh(&app);
+    done?;
+    see(&app, &captain)
+}
+
+/// Asks for a folder with the Mac's own window, so the page never names a path.
+#[tauri::command(async)]
+pub fn add_repo(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    captain.busy.store(true, Ordering::Relaxed);
+    let picked = app.dialog().file().set_title("Choose a repo that agents may work on").blocking_pick_folder();
+    captain.busy.store(false, Ordering::Relaxed);
+    let shown = app.clone();
+    let _ = app.run_on_main_thread(move || crate::show(&shown));
+    if let Some(folder) = picked {
+        let folder = folder.into_path().map_err(|e| e.to_string())?;
+        setup::add_repo(&captain.home, &folder, None)?;
+        captain.tell(Event::Reload);
+    }
+    see(&app, &captain)
+}
+
+#[tauri::command]
+pub fn remove_repo(app: AppHandle, captain: State<Captain>, name: String) -> Answer<Look> {
+    setup::remove_repo(&captain.home, &name)?;
+    captain.tell(Event::Reload);
+    see(&app, &captain)
+}
+
+/// Pausing lets running agents finish their turn and takes nothing new.
+#[tauri::command]
+pub fn pause(captain: State<Captain>, paused: bool) {
+    captain.tell(Event::Pause(paused));
+}
+
+/// Try now, instead of waiting out a limit or a lost connection.
+#[tauri::command]
+pub fn retry(captain: State<Captain>) {
+    captain.tell(Event::Retry);
+}
+
+#[tauri::command]
+pub fn notify(app: AppHandle, captain: State<Captain>, kind: Kind, on: bool) -> Answer<Look> {
+    {
+        let mut choices = captain.choices.lock().unwrap();
+        if on { choices.quiet.remove(&kind) } else { choices.quiet.insert(kind) };
+    }
+    keep(&captain)?;
+    see(&app, &captain)
+}
+
+#[tauri::command]
+pub fn at_login(app: AppHandle, captain: State<Captain>, on: bool) -> Answer<Look> {
+    let launcher = app.autolaunch();
+    if on { launcher.enable() } else { launcher.disable() }.map_err(|e| e.to_string())?;
+    see(&app, &captain)
+}
+
+/// Opens a page of a connected team's website, or the website named while connecting. Never any other address.
+#[tauri::command]
+pub fn open(app: AppHandle, captain: State<Captain>, team: Option<String>, page: Option<String>, address: Option<String>) -> Answer<()> {
+    let config = captain.home.config()?;
+    let url = match (team, address) {
+        (Some(team), _) => {
+            let found = config.teams.iter().find(|t| t.team() == team).ok_or("That team is not connected")?;
+            let page = match page.as_deref() {
+                Some("needs-me") => "/needs-me",
+                Some("machines") => "/machines",
+                _ => "",
+            };
+            format!("{}/t/{}{page}", found.url, found.slug)
+        }
+        (None, Some(address)) => captain_daemon::api::check_address(&address)?,
+        _ => return Err("Nothing to open".into()),
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn hide(app: AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command(async)]
+pub fn quit(app: AppHandle) {
+    crate::quit(&app);
+}

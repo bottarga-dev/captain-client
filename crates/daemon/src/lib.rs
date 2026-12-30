@@ -1,0 +1,34 @@
+//! Runs agents on a person's own computer. It asks Captain for issues, starts Claude Code on each
+//! one in its own copy of the repo, and tells Captain how it went.
+
+pub mod api;
+pub mod claude;
+pub mod engine;
+pub mod git;
+pub mod setup;
+pub mod summary;
+pub mod store;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// Milliseconds since 1970.
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+pub fn random_bytes() -> [u8; 16] {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("this computer gives no random numbers");
+    bytes
+}
+
+/// A version 4 UUID, the form Claude Code wants for a conversation.
+pub fn uuid() -> String {
+    let mut b = random_bytes();
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}

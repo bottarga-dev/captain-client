@@ -1,0 +1,118 @@
+//! `captain` on the command line.
+
+use captain_daemon::engine::{self, Event, Notice, Status, Watcher};
+use captain_daemon::store::Home;
+use captain_daemon::{Result, now, setup, summary};
+use std::io::{IsTerminal, Read};
+use std::path::Path;
+
+const HELP: &str = "captain runs your agents on this computer.
+
+  captain connect <address>        Connect to a team. Paste the token from the Machines page
+  captain repo add <folder>        Let agents work on this repo, in their own copies of it
+  captain repo remove <owner/name>
+  captain run                      Start working. Ctrl+C stops, and the next start continues
+  captain status                   Show what is running
+";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = match args.as_slice() {
+        ["connect", address] => connect(address),
+        ["repo", "add", folder] => add_repo(folder, None),
+        ["repo", "add", folder, "--name", name] => add_repo(folder, Some(name)),
+        ["repo", "remove", name] => remove_repo(name),
+        ["run"] => run(),
+        ["status"] => status(),
+        _ => {
+            print!("{HELP}");
+            Ok(())
+        }
+    };
+    if let Err(why) = done {
+        eprintln!("{why}");
+        std::process::exit(1);
+    }
+}
+
+fn connect(address: &str) -> Result<()> {
+    // Read from the input and never as an argument, because other programs can see arguments.
+    let mut token = String::new();
+    if std::io::stdin().is_terminal() {
+        println!("Paste the token from the Machines page and press Enter:");
+        std::io::stdin().read_line(&mut token).map_err(|e| e.to_string())?;
+    } else {
+        std::io::stdin().take(1000).read_to_string(&mut token).map_err(|e| e.to_string())?;
+    }
+    let home = Home::open()?;
+    let (connection, machine) = setup::connect(&home, address, &token)?;
+    println!("Connected to {} as {machine}.", connection.name);
+    if home.config()?.repos.is_empty() {
+        println!("Next, add a repo: captain repo add <folder>");
+    }
+    Ok(())
+}
+
+fn add_repo(folder: &str, name: Option<&str>) -> Result<()> {
+    let repo = setup::add_repo(&Home::open()?, Path::new(folder), name).map_err(|why| format!("{why}. If it is on GitHub under another address, add --name owner/repo"))?;
+    println!("Agents can now work on {}. Your own files in {} stay as they are.", repo.name, repo.path.display());
+    Ok(())
+}
+
+fn remove_repo(name: &str) -> Result<()> {
+    if setup::remove_repo(&Home::open()?, name)? { Ok(()) } else { Err(format!("{name} was not added")) }
+}
+
+struct Terminal(Vec<String>);
+
+impl Watcher for Terminal {
+    fn status(&mut self, status: &Status) {
+        let lines = describe(status);
+        if lines != self.0 {
+            println!("{}\n", lines.join("\n"));
+            self.0 = lines;
+        }
+    }
+    fn notice(&mut self, notice: Notice) {
+        let (_, title, body) = summary::words(&notice, now());
+        println!("{title}. {body}");
+    }
+}
+
+fn describe(status: &Status) -> Vec<String> {
+    let mut lines = vec![format!("{} of {} workers busy", status.running.len(), status.workers)];
+    lines.extend(status.teams.iter().map(|t| {
+        let state = if !t.online { "not connected" } else if t.working { "connected" } else { "switched off on the website" };
+        format!("  {} ({state}){}", t.name, t.problem.as_ref().map_or(String::new(), |p| format!(": {p}")))
+    }));
+    lines.extend(status.running.iter().map(|r| format!("  {} {}", r.issue, r.title)));
+    lines.extend(status.waiting.iter().map(|r| format!("  {} {} (waiting)", r.issue, r.title)));
+    lines.extend(status.problem.iter().cloned());
+    if !status.kept.is_empty() {
+        lines.push(format!("Copies with work that is not on GitHub, yours to check and delete:\n  {}", status.kept.join("\n  ")));
+    }
+    lines
+}
+
+fn run() -> Result<()> {
+    let handle = engine::start(Home::open()?, Box::new(Terminal(vec![])))?;
+    let events = handle.events.clone();
+    ctrlc::set_handler(move || {
+        println!("Stopping the agents. The next start continues their work.");
+        let _ = events.send(Event::Quit);
+    })
+    .map_err(|e| e.to_string())?;
+    handle.wait();
+    Ok(())
+}
+
+fn status() -> Result<()> {
+    let path = Home::open()?.0.join("status.json");
+    let status: Option<Status> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    match status {
+        Some(status) if now() - status.at < 90_000 => println!("{}", describe(&status).join("\n")),
+        _ => println!("Captain is not running on this computer. Start it with: captain run"),
+    }
+    Ok(())
+}

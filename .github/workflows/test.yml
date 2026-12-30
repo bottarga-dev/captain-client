@@ -1,0 +1,73 @@
+name: Tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+  app:
+    # The menu bar app only builds on a Mac. This checks its Rust for a Mac from Linux, which costs far less.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            crates/app/target
+          key: app-check-${{ hashFiles('crates/app/Cargo.lock') }}
+      - run: scripts/check-app.sh
+  system:
+    # The daemon against the real Captain server. The server's repo is private, so this needs a key that can read it.
+    # Until the CAPTAIN_READ_KEY secret exists, the job passes without running the test.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HAS_KEY: ${{ secrets.CAPTAIN_READ_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+        with: { repository: bottarga-uk/captain, ssh-key: "${{ secrets.CAPTAIN_READ_KEY }}", path: server, persist-credentials: false }
+      - if: env.HAS_KEY == 'true'
+        uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - if: env.HAS_KEY == 'true'
+        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - if: env.HAS_KEY == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/bin
+            target
+            server/target
+          key: system-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'server/Cargo.lock') }}
+      - if: env.HAS_KEY == 'true'
+        run: |
+          command -v worker-build || cargo install worker-build --locked --version "^0.10"
+          (cd server && npm ci && npm run build:web)
+          CAPTAIN_SERVER=server node --test tests/*.test.js

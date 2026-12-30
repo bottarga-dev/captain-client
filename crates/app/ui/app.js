@@ -1,0 +1,265 @@
+// The window under the menu bar icon. It shows what the Rust side reports and asks it to do things; it decides nothing itself.
+// Everything that comes from outside (issue titles, team names, errors) is set as text, never as HTML.
+"use strict";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const app = document.getElementById("app");
+let look = null;
+let page = "home";
+let error = "";
+let busy = false;
+const draft = { address: "", token: "" };
+
+const NOTICES = [
+  ["question", "An agent has a question", "It waits until you answer"],
+  ["failed", "An agent stopped", "It could not finish an issue"],
+  ["handed_over", "Work is ready for review", "An agent handed an issue over"],
+  ["limit", "Subscription limit reached", "Work pauses until it resets"],
+  ["problem", "Captain has a problem", "Such as Claude Code not being signed in"],
+];
+
+const FACES = ["#9fc4ff", "#8fe0c2", "#ffb39e", "#e0c2ff", "#ffd98a"];
+const ICONS = {
+  back: "M10 3.5 5.5 8l4.5 4.5",
+  board: "M2.5 3h3v10h-3zM6.5 3h3v6h-3zM10.5 3h3v8h-3z",
+  gear: "M2 4.5h12v7H2zM5.5 14h5",
+  check: "M3.5 8.5l3 3 6-7",
+  dash: "M4 8h8",
+  plus: "M8 3.5v9M3.5 8h9",
+  folder: "M2 4.5h4l1.5 1.5H14v6.5H2z",
+};
+
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (key === "class") node.className = value;
+    else if (key === "on") for (const [name, fn] of Object.entries(value)) node.addEventListener(name, fn);
+    else if (key === "style") for (const [name, v] of Object.entries(value)) node.style.setProperty(name, v);
+    else if (value !== false && value != null) node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) node.append(kid);
+  return node;
+}
+
+function svg(path, cls) {
+  const ns = "http://www.w3.org/2000/svg";
+  const node = document.createElementNS(ns, "svg");
+  node.setAttribute("viewBox", "0 0 16 16");
+  node.setAttribute("aria-hidden", "true");
+  if (cls) node.setAttribute("class", cls);
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", path);
+  for (const [k, v] of Object.entries({ fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round" })) p.setAttribute(k, v);
+  node.append(p);
+  return node;
+}
+
+function mark(size, dim) {
+  const ns = "http://www.w3.org/2000/svg";
+  const node = document.createElementNS(ns, "svg");
+  node.setAttribute("viewBox", "0 0 64 64");
+  node.setAttribute("width", size); node.setAttribute("height", size);
+  node.setAttribute("class", dim ? "mark dim" : "mark");
+  node.setAttribute("aria-hidden", "true");
+  const add = (tag, attrs) => { const part = document.createElementNS(ns, tag); for (const k in attrs) part.setAttribute(k, attrs[k]); node.append(part); };
+  add("path", { d: "M20 4H58V16H4C4 9 11 4 20 4Z", fill: "currentColor" });
+  add("rect", { x: 4, y: 19.3, width: 16, height: 11, fill: "currentColor" });
+  add("rect", { x: 4, y: 33.7, width: 16, height: 11, fill: "currentColor" });
+  add("path", { d: "M4 48H58V60H20C11 60 4 55 4 48Z", fill: "currentColor" });
+  add("circle", { cx: 41, cy: 32, r: 9, class: "lamp" });
+  return node;
+}
+
+function ago(since) {
+  const minutes = Math.max(0, Math.round((Date.now() - since) / 60000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return minutes + " min";
+  return Math.floor(minutes / 60) + " h " + (minutes % 60) + " min";
+}
+
+function clock(at) {
+  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function ask(command, args) {
+  if (busy) return;
+  busy = true; error = ""; draw();
+  try {
+    const answer = await invoke(command, args);
+    if (answer && answer.status) look = answer;
+  } catch (why) {
+    error = String(why);
+  }
+  busy = false; draw();
+}
+
+async function refresh() {
+  try { look = await invoke("look"); } catch (why) { error = String(why); }
+  draw();
+}
+
+const sec = (...kids) => el("div", { class: "sec" }, kids);
+const sub = (text, extra) => el("div", { class: "sub " + (extra == null ? "cut" : extra) }, text);
+const btn = (label, fn, cls, icon) => el("button", { class: "btn " + (cls || ""), disabled: busy, on: { click: fn } }, icon && svg(ICONS[icon]), label);
+
+function head(right) {
+  const s = look.status;
+  const online = s.teams.some((t) => t.online);
+  const names = look.teams.map((t) => t.name).join(", ");
+  const machine = (look.teams[0] && look.teams[0].machine) || "This computer";
+  const state = look.trouble ? "Not running" : !s.teams.length ? "Starting" : online ? "Online, " + names : "No connection, " + names;
+  return sec(el("div", { class: "row" }, mark(30, !online),
+    el("div", { class: "grow" }, el("div", { class: "name cut" }, machine), sub(state)), right));
+}
+
+function foot() {
+  return el("footer", null,
+    el("button", { on: { click: () => open(look.teams[0], "") } }, svg(ICONS.board), "Board"),
+    el("button", { on: { click: () => go(page === "settings" ? "home" : "settings") } }, svg(ICONS.gear), page === "settings" ? "Done" : "Settings"),
+    el("button", { on: { click: () => invoke("quit") } }, "Quit"));
+}
+
+function work(run, n, line) {
+  return el("div", { class: "row" },
+    el("div", { class: "face", style: { background: FACES[n % FACES.length] } }, String(n + 1)),
+    el("div", { class: "grow" }, el("div", { class: "label cut" }, run.title), sub(line)));
+}
+
+function teamOf(run) {
+  return look.teams.find((t) => t.site === run.site) || look.teams[0];
+}
+
+function home() {
+  const s = look.status;
+  const asking = s.waiting.filter((r) => r.asking);
+  const queued = s.waiting.filter((r) => !r.asking);
+  const offline = s.teams.length > 0 && !s.teams.some((t) => t.online);
+  const limit = !s.paused && s.paused_until;
+  const out = [head(btn(s.paused ? "Resume" : "Pause", () => pause(!s.paused)))];
+
+  if (look.trouble) out.push(el("div", { class: "band bad wrap" }, look.trouble));
+  if (!look.claude) out.push(el("div", { class: "band bad" }, "Claude Code was not found on this computer. Install it and sign in, then open Captain again."));
+  if (s.paused) out.push(el("div", { class: "band" }, s.running.length ? "Paused. Agents finish what they are doing, then take nothing new." : "Paused. Nothing new is taken."));
+  if (asking.length) {
+    out.push(el("button", { class: "need", on: { click: () => open(teamOf(asking[0]), "needs-me") } },
+      el("span", { class: "grow cut" }, asking.length === 1 ? asking[0].issue + " has a question for you" : asking.length + " questions need you"),
+      el("span", { class: "go" }, "Answer")));
+  }
+
+  const running = s.running.map((run, n) => work(run, n, [run.issue, run.doing, ago(run.since)].join(", ")));
+  const scroll = el("div", { class: "scroll" });
+  if (limit) {
+    scroll.append(sec(el("h2", null, s.problem || "Waiting"),
+      el("p", { class: "lead" }, "Work starts again by itself at " + clock(s.paused_until) + ". Captain never switches to paid use for you."),
+      el("div", null, btn("Check again now", retry, "tall"))));
+    if (queued.length) scroll.append(sec(el("div", { class: "label" }, "What happened to the work"),
+      queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }),
+        el("div", { class: "grow" }, el("div", { class: "cut" }, run.issue + " waits here"), sub("Its conversation and files were kept"))))));
+  } else if (offline) {
+    scroll.append(sec(el("h2", null, "Captain cannot be reached"),
+      el("p", { class: "lead" }, "Your agents keep working. If the connection stays away, their issues return to the queue."),
+      el("div", null, btn("Try now", retry, "tall"))));
+    if (running.length) scroll.append(sec(el("div", { class: "label" }, "Still running here"), running));
+  } else {
+    const bar = el("div", { class: "bar" }, Array.from({ length: Math.max(s.workers, s.running.length, 1) }, (_, n) => el("i", { class: n < s.running.length ? "on" : "" })));
+    scroll.append(sec(
+      el("div", { class: "label" }, s.running.length + " of " + s.workers + (s.workers === 1 ? " worker busy" : " workers busy")),
+      bar, running,
+      !running.length && el("div", { class: "empty" }, s.problem || (s.paused ? "" : "Agents start by themselves when an issue is ready for them."))));
+    if (s.problem && running.length) scroll.append(sec(el("div", { class: "label" }, "Something is wrong"), sub(s.problem, "wrap")));
+    if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
+      queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
+  }
+  if (!look.repos.length) scroll.append(sec(el("div", { class: "label" }, "No repo folder yet"), sub("Agents need a folder to work in.", "wrap"), el("div", null, btn("Add a folder", () => ask("add_repo"), "", "plus"))));
+  if (s.kept.length) scroll.append(sec(el("div", { class: "label" }, "Work that is not on GitHub"), sub("Kept for you to check and delete:", "wrap"), s.kept.map((path) => sub(path, "wrap"))));
+  out.push(scroll, foot());
+  return out;
+}
+
+function setup() {
+  const connected = look.teams.length > 0;
+  const address = el("input", { type: "text", value: draft.address || look.address || "", placeholder: "https://captain.example.com", spellcheck: "false", autocapitalize: "off", on: { input: (e) => (draft.address = e.target.value) } });
+  const token = el("input", { type: "password", value: draft.token, placeholder: "captain_…", spellcheck: "false", on: { input: (e) => (draft.token = e.target.value) } });
+  const connect = () => {
+    const args = { address: address.value.trim(), token: token.value.trim() };
+    if (!args.address || !args.token) { error = "Fill in the address and the token"; return draw(); }
+    draft.token = "";
+    ask("connect", args).then(() => { if (!error) go(look.repos.length ? "home" : "setup"); });
+  };
+  const website = () => invoke("open", { address: address.value.trim() }).catch((why) => { error = String(why); draw(); });
+  const fresh = !connected || look.repos.length > 0;
+  return [el("div", { class: "scroll" }, el("div", { class: "sec", style: { padding: "28px 24px", gap: "18px" } },
+    connected && el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
+    mark(64),
+    el("h2", { class: "big" }, fresh ? "Connect this computer" : "Choose a repo folder"),
+    fresh
+      ? [el("p", { class: "lead" }, "On your Captain website, open Machines and add a machine. Paste the token it shows here."),
+         el("div", { class: "code" },
+           el("label", null, "Address of your Captain website", address),
+           el("label", null, "Token from the Machines page", token)),
+         error && el("p", { class: "error wrap" }, error),
+         btn(busy ? "Connecting…" : "Connect", connect, "pri wide"),
+         el("button", { class: "textlink", on: { click: website } }, "Open the website")]
+      : [el("p", { class: "lead" }, "Agents work in copies beside your folder, so your own files stay as they are."),
+         error && el("p", { class: "error wrap" }, error),
+         btn("Choose a folder", () => ask("add_repo").then(() => { if (!error && look.repos.length) go("home"); }), "pri wide")],
+    el("div", { class: "checks" },
+      el("div", { class: "row" }, svg(look.claude ? ICONS.check : ICONS.dash, look.claude ? "ok" : ""), el("span", { class: look.claude ? "" : "sub" }, look.claude ? "Claude Code found on this computer" : "Claude Code not found. Install it and sign in first")),
+      connected && el("div", { class: "row" }, svg(ICONS.check, "ok"), el("span", null, "Connected to " + look.teams.map((t) => t.name).join(", ")))),
+    el("p", { class: "sub wrap" }, "Captain starts the tool you already use. It never sees your Claude sign-in.")))];
+}
+
+function toggle(label, hint, on, fn) {
+  return el("button", { class: "switch", role: "switch", "aria-checked": String(on), on: { click: fn } },
+    el("div", { class: "grow" }, el("div", { class: "label" }, label), hint && sub(hint, "wrap")), el("span", { class: "knob" }));
+}
+
+function settings() {
+  return [
+    sec(el("div", { class: "row" }, el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
+      el("div", { class: "name grow" }, "Settings"), sub("Captain " + look.version + ", in testing"))),
+    el("div", { class: "scroll" },
+      error && el("div", { class: "band bad wrap" }, error),
+      sec(el("div", null, el("div", { class: "name" }, "Repo folders"), sub("Agents work only inside these.", "wrap")),
+        look.repos.map((r) => el("div", { class: "row" }, svg(ICONS.folder, "folder"),
+          el("div", { class: "grow" }, el("div", { class: "label cut" }, r.name), el("div", { class: "sub cut", title: r.folder }, r.folder)),
+          btn("Remove", () => ask("remove_repo", { name: r.name })))),
+        el("div", null, btn("Add a folder", () => ask("add_repo"), "", "plus"))),
+      sec(el("div", { class: "name" }, "Show a notification when"),
+        NOTICES.map(([kind, label, hint]) => toggle(label, hint, !look.quiet.includes(kind), () => ask("notify", { kind, on: look.quiet.includes(kind) })))),
+      sec(el("div", { class: "name" }, "On this computer"),
+        toggle("Open Captain when I log in", "Agents are ready as soon as the computer is", look.at_login, () => ask("at_login", { on: !look.at_login })),
+        sub("The number of workers is set on the Machines page of the website.", "wrap")),
+      sec(el("div", { class: "name" }, "Teams"),
+        look.teams.map((t) => el("div", { class: "row" },
+          el("div", { class: "grow" }, el("div", { class: "label cut" }, t.name), sub(t.site.replace(/^https?:\/\//, ""))),
+          btn("Disconnect", () => ask("disconnect", { team: t.id })))),
+        sub("Disconnecting gives this computer's issues back to the queue. Unpushed files stay here.", "wrap"),
+        el("div", null, btn("Connect another team", () => go("setup"), "", "plus")))),
+    foot(),
+  ];
+}
+
+function draw() {
+  if (!look) { app.replaceChildren(el("div", { class: "empty" }, error || "")); return; }
+  const view = !look.teams.length || page === "setup" ? setup() : page === "settings" ? settings() : home();
+  const scroll = app.querySelector(".scroll")?.scrollTop || 0;
+  const focused = document.activeElement?.tagName === "INPUT" ? document.activeElement.type : null;
+  app.replaceChildren(...view.flat(Infinity).filter(Boolean));
+  const body = app.querySelector(".scroll");
+  if (body) body.scrollTop = scroll;
+  if (focused) app.querySelector(`input[type=${focused}]`)?.focus();
+}
+
+function go(to) { page = to; error = ""; draw(); }
+function retry() { invoke("retry"); setTimeout(refresh, 600); }
+function pause(paused) { invoke("pause", { paused }); look.status.paused = paused; draw(); setTimeout(refresh, 400); }
+function open(team, page) { if (team) invoke("open", { team: team.id, page }).then(() => invoke("hide")).catch((why) => { error = String(why); draw(); }); }
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") invoke("hide"); });
+listen("status", refresh);
+listen("shown", refresh);
+setInterval(() => { if (look && !busy && document.activeElement?.tagName !== "INPUT") draw(); }, 30000);
+refresh();

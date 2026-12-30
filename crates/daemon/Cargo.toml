@@ -1,0 +1,24 @@
+[package]
+name = "captain-daemon"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# The engine is a library with no interface in it, so that the menu bar app and the command line share it.
+[lib]
+name = "captain_daemon"
+
+[[bin]]
+name = "captain"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ctrlc = { version = "3.5", features = ["termination"] }
+getrandom = "0.3"
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

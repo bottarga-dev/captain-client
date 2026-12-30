@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+// Stands in for Claude Code. It takes the same arguments, prints the same kind of lines and uses the
+// real Captain tools. What it does depends on the title of the issue.
+import { execSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2), after = (name) => args[args.indexOf(name) + 1];
+const prompt = readFileSync(0, "utf8"), resumed = args.includes("--resume");
+const conversation = after(resumed ? "--resume" : "--session-id");
+const { url, headers } = JSON.parse(readFileSync(after("--mcp-config"), "utf8")).mcpServers.captain;
+const memory = join(process.env.CAPTAIN_HOME, `conversation-${conversation}`);
+if (resumed !== existsSync(memory)) throw new Error("No conversation found");
+appendFileSync(memory, prompt + "\n");
+if (process.env.ANTHROPIC_API_KEY) throw new Error("The API key must not reach the agent");
+
+const say = (line) => console.log(JSON.stringify(line));
+const tool = async (name, input) => {
+  const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input } }) });
+  const { result } = await r.json();
+  if (result.isError) throw new Error(result.content[0].text);
+  return JSON.parse(result.content[0].text);
+};
+const end = (text) => { say({ type: "result", subtype: "success", is_error: false, result: text }); process.exit(0); };
+
+// A captain run: it has only the captain's tools, and this captain likes the newest issue first.
+if (prompt.startsWith("You are the captain")) {
+  if (!url.endsWith("?as=captain")) throw new Error("A captain must ask for the captain's tools");
+  const column = await tool("get_column", {});
+  const order = column.issues.map((i) => ({ issue: i.issue, reason: `Newest first: ${i.title}` })).reverse();
+  await tool("set_order", { order, note: `Reversed ${column.column}` });
+  end("Ordered");
+}
+const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
+
+const finish = async (summary) => {
+  writeFileSync("work.txt", summary);
+  execSync(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`);
+  await tool("finish_issue", { summary });
+  end("Done");
+};
+
+say({ type: "system", subtype: "init", session_id: conversation });
+say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/x/readme.md" } }] } });
+if (title === "Easy") await finish("easy");
+if (title === "Ask") {
+  if (resumed) await finish(`chose ${/The answer: (.*)/.exec(prompt)[1]}`);
+  await tool("ask_human", { question: "Red or blue?" });
+  end("Waiting");
+}
+if (title === "Forgetful") resumed ? await finish("reminded") : end("I think I am done");
+if (title === "Slow") resumed ? await finish("continued") : await new Promise((r) => setTimeout(r, 60_000));
+if (title === "Limit") {
+  say({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: Math.floor(Date.now() / 1000) + 3600 } });
+  say({ type: "result", subtype: "success", is_error: true, result: "You have reached your limit" });
+  process.exit(1);
+}
