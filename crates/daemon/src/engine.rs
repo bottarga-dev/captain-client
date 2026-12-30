@@ -3,6 +3,7 @@
 use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
+use crate::usage::{self, Usage};
 use crate::{Result, git, now, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,6 +29,9 @@ pub struct Status {
     pub problem: Option<String>,
     /// Copies of a repo that hold work which is not on GitHub.
     pub kept: Vec<String>,
+    /// Tokens the Claude subscription used lately, on this computer, in and outside Captain.
+    #[serde(default)]
+    pub usage: Usage,
     pub at: i64,
 }
 
@@ -118,6 +122,9 @@ struct Engine {
     watcher: Box<dyn Watcher>,
     shown: Status,
     limit: Duration,
+    usage: usage::Reader,
+    /// When the logs were last read, and what they held.
+    used: (i64, Usage),
 }
 
 /// A running engine. Send it events to steer it.
@@ -163,6 +170,8 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         watcher,
         shown: Status::default(),
         limit: Duration::from_secs(minutes * 60),
+        usage: usage::Reader::default(),
+        used: (0, Usage::default()),
     };
     let thread = std::thread::spawn(move || {
         engine.work(&inbox);
@@ -691,6 +700,11 @@ impl Engine {
     }
 
     fn show(&mut self) {
+        if now() - self.used.0 > MINUTE
+            && let Some(folder) = usage::Reader::folder()
+        {
+            self.used = (now(), self.usage.look(&folder, now()));
+        }
         let view = |r: &Run| {
             let active = self.active.get(&r.session);
             let team = self.teams.iter().find(|t| t.connection.team() == r.team);
@@ -722,6 +736,7 @@ impl Engine {
             paused_until: self.paused_until,
             problem: self.problem.clone(),
             kept: self.kept.clone(),
+            usage: self.used.1,
             at: self.shown.at,
         };
         if status != self.shown || now() - self.shown.at > 25_000 {

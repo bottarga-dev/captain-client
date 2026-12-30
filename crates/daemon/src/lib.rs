@@ -7,6 +7,7 @@ pub mod engine;
 pub mod git;
 pub mod setup;
 pub mod summary;
+pub mod usage;
 pub mod store;
 
 use std::time::{SystemTime, UNIX_EPOCH};
