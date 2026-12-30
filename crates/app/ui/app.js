@@ -273,7 +273,7 @@ function toggle(label, hint, on, fn) {
 function allowance() {
   const state = look.notifications, off = state === "refused";
   const words = {
-    allowed: "This Mac shows Captain's notifications.",
+    allowed: "This Mac shows Captain's notifications. If a test shows no banner, the Mac is holding banners back: it does that while a Focus is on, and while the screen is shared or mirrored. The number on the Dock icon still shows.",
     refused: "This Mac is set not to show Captain's notifications, so you would miss it when an agent needs you. Allow them for Captain in System Settings.",
     undecided: "This Mac has not asked you yet whether Captain may show notifications. Send a test and choose Allow.",
   }[state] || "";

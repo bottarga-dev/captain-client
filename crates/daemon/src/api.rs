@@ -48,7 +48,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(connection: Connection) -> Self {
-        let http = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(25))).http_status_as_error(false).max_redirects(0).build().into();
+        let http = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(25))).timeout_connect(Some(Duration::from_secs(6))).http_status_as_error(false).max_redirects(0).build().into();
         Self { http, connection }
     }
 
@@ -56,13 +56,24 @@ impl Client {
     pub fn call(&self, op: &str, input: Value, request_key: Option<&str>) -> Result<Value, Fault> {
         let url = format!("{}/api/machine/call/{op}", self.connection.url);
         let lost = |e: ureq::Error| Fault::Unreachable(e.to_string());
-        let mut response = self
-            .http
-            .post(&url)
-            .header("authorization", format!("Bearer {}", self.connection.token))
-            .header("content-type", "application/json")
-            .send(json!({ "input": input, "request_key": request_key }).to_string())
-            .map_err(lost)?;
+        let body = json!({ "input": input, "request_key": request_key }).to_string();
+        let send = || self.http.post(&url).header("authorization", format!("Bearer {}", self.connection.token)).header("content-type", "application/json").send(body.as_str());
+        // A first connection can fail where a second works, such as over a network whose IPv6 goes nowhere.
+        // Nothing has reached Captain when connecting fails, so trying again repeats nothing.
+        let unconnected = |e: &ureq::Error| match e {
+            ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => true,
+            ureq::Error::Io(io) => matches!(io.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable),
+            _ => false,
+        };
+        let mut tried = send();
+        for wait in [300, 1500] {
+            if !tried.as_ref().is_err_and(unconnected) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(wait));
+            tried = send();
+        }
+        let mut response = tried.map_err(lost)?;
         let status = response.status().as_u16();
         let text = response.body_mut().with_config().limit(20_000_000).read_to_string().map_err(lost)?;
         let answer: Value = serde_json::from_str(&text).unwrap_or_default();
