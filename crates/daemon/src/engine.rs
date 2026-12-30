@@ -740,7 +740,7 @@ impl Engine {
             // Leave the run as it is. The next report decides.
             Err(Fault::Unreachable(_)) => return,
             Err(_) => {
-                let handed_over = client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|i| i["status"] == "in_review");
+                let handed_over = client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|i| i["status"] == "in_review" || !i["handover"].is_null());
                 if handed_over && matches!(how, Ended::Finished(_)) {
                     self.watcher.notice(Notice::HandedOver { issue, title });
                 }
