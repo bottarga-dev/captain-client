@@ -145,7 +145,18 @@ mod tests {
         assert_eq!(ensure(&workspace, "acme/web", way, "gh").unwrap(), place);
         // A copy for a run can be made from it, as for a repo the person chose.
         assert!(!crate::git::prepare(&place, &workspace.join("work/acme-web/GAL-1-abcdef"), "captain-local/GAL-1-abcdef", "GAL-1", "main").unwrap());
-        assert!(workspace.join("work/acme-web/GAL-1-abcdef/a.txt").is_file());
+        let copy = workspace.join("work/acme-web/GAL-1-abcdef");
+        assert!(copy.join("a.txt").is_file());
+        // The copy stays while its work is only here, and goes once the work is pushed the way agents push it.
+        let clean_up = || crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap();
+        std::fs::write(copy.join("b.txt"), "b").unwrap();
+        assert!(!clean_up());
+        run(&copy, &["add", "."]);
+        run(&copy, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "work"]);
+        assert!(!clean_up());
+        run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
+        assert!(clean_up());
+        assert!(!copy.exists());
 
         let refused = reach("acme/secret", "gh").unwrap_err();
         assert!(refused.contains("acme/secret") && refused.contains("gh auth login"), "{refused}");
