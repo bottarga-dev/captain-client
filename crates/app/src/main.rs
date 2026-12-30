@@ -125,6 +125,11 @@ pub fn quit(app: &AppHandle) {
 }
 
 fn main() {
+    // Claude Code calls this program before every tool of a run, to check it against the never-allow list. That is no reason to open a window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "guard") {
+        std::process::exit(captain_daemon::guard::main(&args[1..]));
+    }
     let home = Home::open().expect("Captain needs a folder of its own in your home folder");
     let choices: Choices = store::read(&home.file("app.json")).unwrap_or_default();
     let captain = Captain {

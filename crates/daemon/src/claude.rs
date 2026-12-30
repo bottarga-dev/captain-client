@@ -19,6 +19,8 @@ pub struct Job<'a> {
     /// Where the log and the connection file go.
     pub run_folder: &'a Path,
     pub url: &'a str,
+    /// The repo's default branch, which no agent may merge into. Empty if the run is not about a repo.
+    pub default_branch: &'a str,
     /// The tools to ask Captain for: empty for a worker, or `captain` or `reviewer` for those runs.
     pub tools: &'a str,
     /// Good for this one issue only.
@@ -160,11 +162,15 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         &connection,
         &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
+    // The never-allow list. Only a run that works on an issue has somebody to ask.
+    let guard = std::env::current_exe().map_err(|e| format!("Captain cannot find its own program: {e}"))?;
+    let rules = crate::guard::settings(&guard, job.folder, job.default_branch, job.tools.is_empty().then_some(connection.as_path()));
     let mut command = Command::new(job.program);
     command
         .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--permission-prompts", "none"])
         .args(["--strict-mcp-config", "--allowedTools", "mcp__captain", "--mcp-config"])
         .arg(&connection)
+        .args(["--settings", &rules])
         .args([if job.resume { "--resume" } else { "--session-id" }, job.conversation])
         .current_dir(job.folder)
         // Set when Captain itself was started from inside Claude Code.

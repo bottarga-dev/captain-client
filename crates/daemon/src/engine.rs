@@ -108,6 +108,8 @@ struct Side {
     what: String,
     /// For a review: the repo and the copy of it that the reviewer reads.
     copy: Option<(PathBuf, PathBuf)>,
+    /// For a review: the repo's default branch.
+    default_branch: String,
 }
 
 /// The process of one run.
@@ -590,7 +592,7 @@ impl Engine {
             text("project")
         );
         let Ok(folder) = self.home.run_folder(&text("run")) else { return };
-        let side = Side { tools: "captain", team: self.teams[i].connection.team().to_string(), what: format!("Ordering {} in {}", text("column"), text("project")), copy: None };
+        let side = Side { tools: "captain", team: self.teams[i].connection.team().to_string(), what: format!("Ordering {} in {}", text("column"), text("project")), copy: None, default_branch: String::new() };
         self.side_run(i, run, side, prompt, folder);
     }
 
@@ -616,7 +618,7 @@ impl Engine {
             repo,
             text("title")
         );
-        let side = Side { tools: "reviewer", team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.ok().map(|l| (l, folder.clone())) };
+        let side = Side { tools: "reviewer", team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.ok().map(|l| (l, folder.clone())), default_branch: main };
         self.side_run(i, run, side, prompt, folder);
     }
 
@@ -629,7 +631,7 @@ impl Engine {
             text("project")
         );
         let Ok(folder) = self.home.run_folder(&text("run")) else { return };
-        let side = Side { tools: "release", team: self.teams[i].connection.team().to_string(), what: format!("Planning the release of {}", text("milestone")), copy: None };
+        let side = Side { tools: "release", team: self.teams[i].connection.team().to_string(), what: format!("Planning the release of {}", text("milestone")), copy: None, default_branch: String::new() };
         self.side_run(i, run, side, prompt, folder);
     }
 
@@ -652,7 +654,7 @@ impl Engine {
         let doing = match tools { "reviewer" => "Reading the change", "release" => "Reading what was finished", _ => "Reading the column" };
         let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
         let (id, token) = (text("run"), text("token"));
-        let (url, team_id) = (self.teams[i].connection.url.clone(), side.team.clone());
+        let (url, team_id, default_branch) = (self.teams[i].connection.url.clone(), side.team.clone(), side.default_branch.clone());
         let Ok(run_folder) = self.home.run_folder(&id) else { return };
         let stopper = Stopper::default();
         self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: doing.into(), since: now() });
@@ -667,6 +669,7 @@ impl Engine {
                 folder: &folder,
                 run_folder: &run_folder,
                 url: &url,
+                default_branch: &default_branch,
                 tools,
                 credential: &format!("captain_{team_id}_{token}"),
                 conversation: &crate::uuid(),
@@ -730,6 +733,7 @@ impl Engine {
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let Some(team) = self.teams.iter().find(|t| t.connection.team() == self.runs[at].team) else { return };
         let url = team.connection.url.clone();
+        let default_branch = team.branches.get(&self.runs[at].repo.to_lowercase()).cloned().unwrap_or_default();
         let prompt = if !self.runs[at].started {
             self.runs[at].prompt.clone()
         } else {
@@ -781,6 +785,7 @@ impl Engine {
                 folder: &run.folder,
                 run_folder: &run_folder,
                 url: &url,
+                default_branch: &default_branch,
                 tools: "",
                 credential: &format!("captain_{}_{}", run.team, run.claim_token),
                 conversation: &run.conversation,
