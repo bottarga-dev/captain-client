@@ -1,9 +1,9 @@
 /* The window under the menu bar icon, after the Night watch tray screens: one panel, sections divided by a line. */
 @font-face { font-family: Figtree; src: url(fonts/figtree.woff2) format("woff2"); font-weight: 300 900; font-display: block; }
 * { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+html, body { margin: 0; height: 100%; background: var(--panel); overflow: hidden; }
 body { font: 500 14px/1.45 Figtree, -apple-system, system-ui, sans-serif; color: var(--ink); -webkit-user-select: none; user-select: none; cursor: default; }
-main { height: 100%; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+main { height: 100%; display: flex; flex-direction: column; background: var(--panel); overflow: hidden; }
 button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; padding: 0; }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
 h1, h2, h3, p { margin: 0; }

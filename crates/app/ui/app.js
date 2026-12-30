@@ -278,7 +278,7 @@ function draw() {
 function go(to) { page = to; error = ""; draw(); }
 function retry() { invoke("retry"); setTimeout(refresh, 600); }
 function pause(paused) { invoke("pause", { paused }); look.status.paused = paused; draw(); setTimeout(refresh, 400); }
-function open(team, page) { if (team) invoke("open", { team: team.id, page }).then(() => invoke("hide")).catch((why) => { error = String(why); draw(); }); }
+function open(team, page) { if (team) invoke("open", { team: team.id, page }).catch((why) => { error = String(why); draw(); }); }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") invoke("hide"); });
 listen("status", refresh);
