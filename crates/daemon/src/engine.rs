@@ -4,7 +4,7 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, merge, now, release, uuid};
+use crate::{Result, git, merge, now, release, repos, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -135,6 +135,8 @@ struct Engine {
     paused: bool,
     paused_until: Option<i64>,
     problem: Option<String>,
+    /// Whether this computer can read each repo on GitHub, by lower-case name: the way in, or why not and when that was found.
+    access: HashMap<String, std::result::Result<repos::Way, (String, Instant)>>,
     kept: Vec<String>,
     watcher: Box<dyn Watcher>,
     shown: Status,
@@ -185,6 +187,7 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         paused: false,
         paused_until: None,
         problem: None,
+        access: HashMap::new(),
         kept: vec![],
         watcher,
         shown: Status::default(),
@@ -355,9 +358,11 @@ impl Engine {
         let id = team.connection.team();
         json!({
             "tool": "Claude Code", "stopping": stopping,
+            // This computer fetches repos itself, so it can work on every repo of the team that GitHub lets it read.
+            "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
             "sessions": self.runs.iter().filter(|r| r.team == id).map(|r| &r.session).collect::<Vec<_>>(),
-            "problem": if self.paused { Some("Paused at the computer") } else { self.problem.as_deref() },
+            "problem": if self.paused { Some("Paused at the computer".to_string()) } else { self.problem.clone().or_else(|| self.refused()) },
             "paused_until": self.paused_until,
         })
     }
@@ -394,10 +399,19 @@ impl Engine {
             .flatten()
             .filter_map(|r| Some((r["full_name"].as_str()?.to_lowercase(), r["default_branch"].as_str()?.to_string())))
             .collect();
-        team.status.problem = (team.branches.is_empty()).then(|| match unlinked.as_slice() {
-            [] => "No repo is added on this computer".to_string(),
-            names => format!("Not linked to this team: {}", names.join(", ")),
-        });
+        let _ = unlinked;
+        let names: Vec<String> = team.branches.keys().cloned().collect();
+        let before = self.cannot();
+        self.look_for(&names);
+        let refused = self.refused();
+        let team = &mut self.teams[i];
+        team.branches.retain(|name, _| !matches!(self.access.get(name), Some(Err(_))));
+        team.status.problem = if team.branches.is_empty() { Some(refused.unwrap_or_else(|| "No repo is linked to this team yet".to_string())) } else { refused };
+        if self.cannot() != before {
+            // Said at once, so that Captain stops offering this computer issues of a repo it cannot read.
+            let _ = self.teams[i].client.call("machine_sync", self.report(&self.teams[i], false), None);
+        }
+        let team = &mut self.teams[i];
 
         let id = team.connection.team().to_string();
         let sessions = answer["sessions"].as_array().cloned().unwrap_or_default();
@@ -465,28 +479,80 @@ impl Engine {
         }
     }
 
+    /// Repos that GitHub refused this computer, as the team names them.
+    fn cannot(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.access.iter().filter(|(_, found)| found.is_err()).map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// What to tell the person about refused repos, if there are any.
+    fn refused(&self) -> Option<String> {
+        self.access.values().find_map(|found| found.as_ref().err().map(|(why, _)| why.clone()))
+    }
+
+    /// Asks GitHub about repos not asked about yet, and again about refused ones after ten minutes: the person may have signed in since.
+    fn look_for(&mut self, names: &[String]) {
+        let gh = self.config.gh.clone().unwrap_or_else(merge::find);
+        for name in names {
+            let known = match self.access.get(name) {
+                Some(Ok(_)) => true,
+                Some(Err((_, when))) => when.elapsed() < Duration::from_secs(600),
+                None => false,
+            };
+            if known || self.config.repos.iter().any(|r| r.name.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let found = repos::reach(name, &gh).map_err(|why| (why, Instant::now()));
+            self.access.insert(name.clone(), found);
+        }
+    }
+
+    /// The repo on this computer: one the person pointed to, or the one in the working folder, fetched on first need.
+    fn local_repo(&mut self, repo: &str) -> Result<std::path::PathBuf> {
+        if let Some(own) = self.config.repos.iter().find(|r| r.name.eq_ignore_ascii_case(repo)) {
+            return Ok(own.path.clone());
+        }
+        let name = repo.to_lowercase();
+        self.look_for(std::slice::from_ref(&name));
+        let gh = self.config.gh.clone().unwrap_or_else(merge::find);
+        match self.access.get(&name) {
+            Some(Ok(way)) => repos::ensure(&self.config.workspace(), repo, *way, &gh),
+            Some(Err((why, _))) => Err(why.clone()),
+            None => Err(format!("The repo {repo} is not set up on this computer")),
+        }
+    }
+
+    /// Where the copies for runs on a repo go.
+    fn copies(&self, repo: &str) -> std::path::PathBuf {
+        self.config.workspace().join("work").join(repo.replace('/', "-"))
+    }
+
     fn begin(&mut self, i: usize, claim: &Value) {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let issue = &claim["issue"];
         let (id, session) = (text(&issue["id"]), text(&claim["session"]));
         let repo = text(&issue["repo_name"]);
-        let local = self.config.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&repo)).cloned();
+        let local = self.local_repo(&repo);
         let default_branch = self.teams[i].branches.get(&repo.to_lowercase()).cloned();
         // The id becomes a folder and a branch, so it must look like GAL-12.
         let safe = id.len() < 30 && id.split_once('-').is_some_and(|(k, n)| k.chars().all(|c| c.is_ascii_uppercase()) && n.parse::<u32>().is_ok());
         let ready = match (local, default_branch) {
-            (Some(local), Some(branch)) if safe && session.len() >= 6 && session.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            (Ok(local), Some(branch)) if safe && session.len() >= 6 && session.chars().all(|c| c.is_ascii_alphanumeric()) => {
                 let name = format!("{id}-{}", &session[..6]);
-                let folder = self.home.0.join("work").join(repo.replace('/', "-")).join(&name);
+                let folder = self.copies(&repo).join(&name);
                 let local_branch = format!("captain-local/{name}");
-                git::prepare(&local.path, &folder, &local_branch, &id, &branch).map(|earlier| (local, folder, local_branch, branch, earlier))
+                git::prepare(&local, &folder, &local_branch, &id, &branch).map(|earlier| (local, folder, local_branch, branch, earlier))
             }
+            (Err(why), _) => Err(why),
             _ => Err(format!("The repo {repo} is not set up on this computer")),
         };
         let (local, folder, local_branch, default_branch, earlier) = match ready {
             Ok(ready) => ready,
             Err(why) => {
-                let input = json!({ "session": session, "note": format!("The computer could not prepare a copy of the repo. {why}"), "failed": true });
+                // A repo this computer may not read is no fault of the issue, so it does not count as a failed try.
+                let failed = !matches!(self.access.get(&repo.to_lowercase()), Some(Err(_)));
+                let input = json!({ "session": session, "note": format!("The computer could not prepare a copy of the repo. {why}"), "failed": failed });
                 let _ = self.teams[i].client.call("release_issue", input, None);
                 self.teams[i].status.problem = Some(why.clone());
                 self.watcher.notice(Notice::Failed { issue: id, title: text(&issue["title"]), why });
@@ -500,7 +566,7 @@ impl Engine {
             note_seen: claim["note"]["at"].as_i64().unwrap_or(0),
             claim_token: text(&claim["claim_token"]),
             conversation: uuid(),
-            repo_path: local.path,
+            repo_path: local,
             issue: id,
             session: session.clone(),
             repo,
@@ -532,11 +598,11 @@ impl Engine {
     fn review(&mut self, i: usize, run: &Value) {
         let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
         let (id, repo, issue) = (text("run"), text("repo"), text("issue"));
-        let local = self.config.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&repo)).cloned();
-        let folder = self.home.0.join("work").join(repo.replace('/', "-")).join(format!("review-{}", id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>()));
+        let local = self.local_repo(&repo);
+        let folder = self.copies(&repo).join(format!("review-{}", id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>()));
         let ready = match &local {
-            Some(local) => git::review_copy(&local.path, &folder, &text("branch"), &text("head")),
-            None => Err(format!("The repo {repo} is not set up on this computer")),
+            Ok(local) => git::review_copy(local, &folder, &text("branch"), &text("head")),
+            Err(why) => Err(why.clone()),
         };
         if let Err(why) = ready {
             let _ = self.teams[i].client.call("review_run_ended", json!({ "run": id, "note": why }), None);
@@ -550,7 +616,7 @@ impl Engine {
             repo,
             text("title")
         );
-        let side = Side { tools: "reviewer", team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.map(|l| (l.path, folder.clone())) };
+        let side = Side { tools: "reviewer", team: self.teams[i].connection.team().to_string(), what: format!("Reviewing {issue}"), copy: local.ok().map(|l| (l, folder.clone())) };
         self.side_run(i, run, side, prompt, folder);
     }
 
@@ -813,7 +879,9 @@ impl Engine {
     /// Runs once at the start: finds copies that were kept earlier, and deletes logs older than two weeks.
     fn tidy(&mut self) {
         let list = |folder: std::path::PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+        // Copies made before there was a working folder lie in Captain's own folder.
         self.kept = list(self.home.0.join("work"))
+            .chain(list(self.config.workspace().join("work")))
             .flat_map(list)
             .filter(|folder| !self.runs.iter().any(|r| r.folder == *folder))
             .map(|folder| folder.display().to_string())

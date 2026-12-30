@@ -34,6 +34,8 @@ pub struct Look {
     mood: Mood,
     words: String,
     teams: Vec<Team>,
+    /// The one folder agents work in.
+    folder: String,
     repos: Vec<Repo>,
     quiet: Vec<Kind>,
     address: Option<String>,
@@ -61,6 +63,7 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         words,
         status,
         teams: config.teams.iter().map(|t| Team { id: t.team().into(), name: t.name.clone(), site: format!("{}/t/{}", t.url, t.slug), machine: t.machine.clone() }).collect(),
+        folder: config.workspace().display().to_string(),
         repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
         quiet: choices.quiet.into_iter().collect(),
         address: choices.address,
@@ -104,17 +107,17 @@ pub fn disconnect(app: AppHandle, captain: State<Captain>, team: String) -> Answ
     see(&app, &captain)
 }
 
-/// Asks for a folder with the Mac's own window, so the page never names a path.
+/// Asks for the working folder with the Mac's own window, so the page never names a path.
 #[tauri::command(async)]
-pub fn add_repo(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+pub fn choose_folder(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
     captain.busy.store(true, Ordering::Relaxed);
-    let picked = app.dialog().file().set_title("Choose a repo that agents may work on").blocking_pick_folder();
+    let picked = app.dialog().file().set_title("Choose the folder agents work in").set_can_create_directories(true).blocking_pick_folder();
     captain.busy.store(false, Ordering::Relaxed);
     let shown = app.clone();
     let _ = app.run_on_main_thread(move || crate::show(&shown));
     if let Some(folder) = picked {
         let folder = folder.into_path().map_err(|e| e.to_string())?;
-        setup::add_repo(&captain.home, &folder, None)?;
+        setup::set_folder(&captain.home, &folder)?;
         captain.tell(Event::Reload);
     }
     see(&app, &captain)

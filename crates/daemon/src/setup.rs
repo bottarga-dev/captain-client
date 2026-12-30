@@ -40,7 +40,22 @@ pub fn disconnect(home: &Home, team: &str) -> Result<()> {
     home.save_config(&config)
 }
 
-/// Lets agents work on the repo in this folder. Gives back the repo as it was stored.
+/// Chooses the one folder agents work in. Repos are fetched into it, and runs get their copies there.
+/// Work already under way stays where it is.
+pub fn set_folder(home: &Home, folder: &Path) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+    let folder = folder.canonicalize().map_err(|e| format!("Cannot use {}: {e}", folder.display()))?;
+    // Found now, and not when the first agent starts.
+    let probe = folder.join(format!(".captain-{}", crate::uuid()));
+    std::fs::write(&probe, "").map_err(|e| format!("Captain cannot write in {}: {e}", folder.display()))?;
+    let _ = std::fs::remove_file(probe);
+    let mut config = home.config()?;
+    config.folder = Some(folder.clone());
+    home.save_config(&config)?;
+    Ok(folder)
+}
+
+/// Uses a repo the person already has on this computer, in place of fetching it into the working folder. Gives back the repo as it was stored.
 pub fn add_repo(home: &Home, folder: &Path, name: Option<&str>) -> Result<Repo> {
     let (path, found) = git::inspect(folder).map_err(|_| format!("{} is not a git repo", folder.display()))?;
     let name = name.map(str::to_string).or(found).ok_or("Its origin is not on GitHub, so Captain cannot tell which repo it is")?;

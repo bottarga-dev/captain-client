@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Config {
     pub teams: Vec<Connection>,
+    /// The one folder agents work in. Repos are fetched into it and every run gets its copy there. Empty means `Captain` in the home folder.
+    pub folder: Option<PathBuf>,
+    /// Repos the person already has on this computer and wants used instead of a fetched one. Normally empty.
     pub repos: Vec<Repo>,
     /// The program to start. Empty means `claude`.
     pub claude: Option<String>,
@@ -18,6 +21,13 @@ pub struct Config {
     /// GitHub's program, which merges approved pull requests. Empty means `gh`.
     #[serde(default)]
     pub gh: Option<String>,
+}
+
+impl Config {
+    /// The working folder: the one the person chose, or `Captain` in their home folder.
+    pub fn workspace(&self) -> PathBuf {
+        self.folder.clone().or_else(|| std::env::home_dir().map(|home| home.join("Captain"))).unwrap_or_else(|| PathBuf::from("Captain"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -172,7 +172,6 @@ function home() {
     if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
       queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
   }
-  if (!look.repos.length) scroll.append(sec(el("div", { class: "label" }, "No repo folder yet"), sub("Agents need a folder to work in.", "wrap"), el("div", null, btn("Add a folder", () => ask("add_repo"), "", "plus"))));
   if (s.kept.length) scroll.append(sec(el("div", { class: "label" }, "Work that is not on GitHub"), sub("Kept for you to check and delete:", "wrap"), s.kept.map((path) => sub(path, "wrap"))));
   out.push(scroll, foot());
   return out;
@@ -186,28 +185,24 @@ function setup() {
     const args = { address: address.value.trim(), token: token.value.trim() };
     if (!args.address || !args.token) { error = "Fill in the address and the token"; return draw(); }
     draft.token = "";
-    ask("connect", args).then(() => { if (!error) go(look.repos.length ? "home" : "setup"); });
+    ask("connect", args).then(() => { if (!error) go("home"); });
   };
   const website = () => invoke("open", { address: address.value.trim() }).catch((why) => { error = String(why); draw(); });
-  const fresh = !connected || look.repos.length > 0;
   return [el("div", { class: "scroll" }, el("div", { class: "sec", style: { padding: "28px 24px", gap: "18px" } },
     connected && el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
     mark(64),
-    el("h2", { class: "big" }, fresh ? "Connect this computer" : "Choose a repo folder"),
-    fresh
-      ? [el("p", { class: "lead" }, "On your Captain website, open Machines and add a machine. Paste the token it shows here."),
-         el("div", { class: "code" },
-           el("label", null, "Address of your Captain website", address),
-           el("label", null, "Token from the Machines page", token)),
-         error && el("p", { class: "error wrap" }, error),
-         btn(busy ? "Connecting…" : "Connect", connect, "pri wide"),
-         el("button", { class: "textlink", on: { click: website } }, "Open the website")]
-      : [el("p", { class: "lead" }, "Agents work in copies beside your folder, so your own files stay as they are."),
-         error && el("p", { class: "error wrap" }, error),
-         btn("Choose a folder", () => ask("add_repo").then(() => { if (!error && look.repos.length) go("home"); }), "pri wide")],
+    el("h2", { class: "big" }, "Connect this computer"),
+    el("p", { class: "lead" }, "On your Captain website, open Machines and add a machine. Paste the token it shows here."),
+    el("div", { class: "code" },
+      el("label", null, "Address of your Captain website", address),
+      el("label", null, "Token from the Machines page", token)),
+    error && el("p", { class: "error wrap" }, error),
+    btn(busy ? "Connecting…" : "Connect", connect, "pri wide"),
+    el("button", { class: "textlink", on: { click: website } }, "Open the website"),
     el("div", { class: "checks" },
       el("div", { class: "row" }, svg(look.claude ? ICONS.check : ICONS.dash, look.claude ? "ok" : ""), el("span", { class: look.claude ? "" : "sub" }, look.claude ? "Claude Code found on this computer" : "Claude Code not found. Install it and sign in first")),
-      connected && el("div", { class: "row" }, svg(ICONS.check, "ok"), el("span", null, "Connected to " + look.teams.map((t) => t.name).join(", ")))),
+      connected && el("div", { class: "row" }, svg(ICONS.check, "ok"), el("span", null, "Connected to " + look.teams.map((t) => t.name).join(", "))),
+      el("div", { class: "row" }, svg(ICONS.folder, "folder"), el("span", { class: "wrap" }, "Agents work in " + look.folder + " and fetch your team's repos there themselves. You can change the folder in Settings."))),
     el("p", { class: "sub wrap" }, "Captain starts the tool you already use. It never sees your Claude sign-in.")))];
 }
 
@@ -222,11 +217,14 @@ function settings() {
       el("div", { class: "name grow" }, "Settings"), sub("Captain " + look.version + ", in testing"))),
     el("div", { class: "scroll" },
       error && el("div", { class: "band bad wrap" }, error),
-      sec(el("div", null, el("div", { class: "name" }, "Repo folders"), sub("Agents work only inside these.", "wrap")),
+      sec(el("div", null, el("div", { class: "name" }, "Working folder"), sub("Agents fetch your team's repos into this folder and work only inside it. Each issue gets its own copy, and your other files are never touched.", "wrap")),
+        el("div", { class: "row" }, svg(ICONS.folder, "folder"),
+          el("div", { class: "grow" }, el("div", { class: "label cut", title: look.folder }, look.folder)),
+          btn("Change", () => ask("choose_folder")))),
+      look.repos.length > 0 && sec(el("div", null, el("div", { class: "name" }, "Repos you already had"), sub("Used in place of fetching them. Remove one and it is fetched into the working folder.", "wrap")),
         look.repos.map((r) => el("div", { class: "row" }, svg(ICONS.folder, "folder"),
           el("div", { class: "grow" }, el("div", { class: "label cut" }, r.name), el("div", { class: "sub cut", title: r.folder }, r.folder)),
-          btn("Remove", () => ask("remove_repo", { name: r.name })))),
-        el("div", null, btn("Add a folder", () => ask("add_repo"), "", "plus"))),
+          btn("Remove", () => ask("remove_repo", { name: r.name }))))),
       sec(el("div", { class: "name" }, "Show a notification when"),
         NOTICES.map(([kind, label, hint]) => toggle(label, hint, !look.quiet.includes(kind), () => ask("notify", { kind, on: look.quiet.includes(kind) })))),
       sec(el("div", { class: "name" }, "On this computer"),

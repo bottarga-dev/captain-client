@@ -16,8 +16,9 @@ const fakeClaude = resolve("tests/fake-claude.js");
 if (server) process.chdir(server);
 const { SITE, signIn } = server ? await import(pathToFileURL(join(server, "tests/site.js")).href) : {};
 
-const box = mkdtempSync(join(tmpdir(), "captain-daemon-")), home = join(box, "home"), origin = join(box, "origin.git"), clone = join(box, "clone");
-const env = { ...process.env, CAPTAIN_HOME: home, ANTHROPIC_API_KEY: "must-not-leak" };
+const box = mkdtempSync(join(tmpdir(), "captain-daemon-")), home = join(box, "home"), origin = join(box, "remotes", "acme", "web.git"), clone = join(box, "clone"), folder = join(box, "work folder");
+// The daemon fetches acme/web from here in place of GitHub.
+const env = { ...process.env, CAPTAIN_HOME: home, CAPTAIN_GIT_BASE: `file://${join(box, "remotes")}`, ANTHROPIC_API_KEY: "must-not-leak" };
 const program = resolve(here, process.env.CARGO_TARGET_DIR ?? "target", "debug/captain");
 const captain = (args, input = "") => execFileSync(program, args, { env, input, encoding: "utf8" });
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -47,7 +48,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const { token, agent } = await call("create_machine", { name: "laptop" });
   mkdirSync(home);
   assert.match(captain(["connect", SITE], token), /Connected to Drive as laptop/);
-  captain(["repo", "add", clone, "--name", "acme/web"]);
+  // No repo is chosen: one working folder, and the daemon fetches what the team links.
+  captain(["folder", folder]);
   const config = join(home, "config.json");
   // A stand-in for GitHub's program, which writes down what it was asked to merge.
   const gh = join(box, "gh"), merged = join(box, "merged.txt");
