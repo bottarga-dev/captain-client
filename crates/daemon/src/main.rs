@@ -9,7 +9,8 @@ use std::path::Path;
 const HELP: &str = "captain runs your agents on this computer.
 
   captain connect <address>        Connect to a team. Paste the token from the Machines page
-  captain repo add <folder>        Let agents work on this repo, in their own copies of it
+  captain folder <folder>          Choose the folder agents work in. Without it they use Captain in your home folder
+  captain repo add <folder>        Optional: use a repo you already have here, in place of fetching it
   captain repo remove <owner/name>
   captain run                      Start working. Ctrl+C stops, and the next start continues
   captain status                   Show what is running
@@ -20,6 +21,7 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
         ["connect", address] => connect(address),
+        ["folder", folder] => Home::open().and_then(|home| setup::set_folder(&home, Path::new(folder))).map(|folder| println!("Agents now work in {}. Repos are fetched into it when an issue needs them.", folder.display())),
         ["repo", "add", folder] => add_repo(folder, None),
         ["repo", "add", folder, "--name", name] => add_repo(folder, Some(name)),
         ["repo", "remove", name] => remove_repo(name),
@@ -48,9 +50,7 @@ fn connect(address: &str) -> Result<()> {
     let home = Home::open()?;
     let (connection, machine) = setup::connect(&home, address, &token)?;
     println!("Connected to {} as {machine}.", connection.name);
-    if home.config()?.repos.is_empty() {
-        println!("Next, add a repo: captain repo add <folder>");
-    }
+    println!("Agents work in {}, and fetch the team's repos into it themselves. To choose another folder: captain folder <folder>", home.config()?.workspace().display());
     Ok(())
 }
 

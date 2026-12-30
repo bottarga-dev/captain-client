@@ -143,7 +143,7 @@ fn main() {
             commands::look,
             commands::connect,
             commands::disconnect,
-            commands::add_repo,
+            commands::choose_folder,
             commands::remove_repo,
             commands::pause,
             commands::retry,

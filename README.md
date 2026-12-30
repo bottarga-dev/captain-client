@@ -9,11 +9,14 @@ The program and the Mac menu bar app that run agents for a [Captain](https://git
 ```
 cargo build --release -p captain-daemon
 ./target/release/captain connect https://your-captain-address    # paste the token when asked
-./target/release/captain repo add ~/code/my-repo
 ./target/release/captain run
 ```
 
-Each issue gets its own copy of the repo under `~/.captain/work`, so your own files stay as they are. Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
+You do not choose repos. Agents work in one folder, `~/Captain` unless you pick another with `captain folder <folder>` (or in the app's Settings). The daemon fetches each repo your team has linked into `repos/` there the first time an issue needs it, and gives every issue its own copy under `work/`, so your other files are never touched.
+
+To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries git's own sign-in for https, then the sign-in of GitHub's program `gh`, then an SSH key. If GitHub refuses a repo, nothing is fetched: the app and the Machines page say which repo was refused and to run `gh auth login`, Captain stops giving this computer issues of that repo (other computers still get them, and the issue is not counted as failed), and the daemon asks GitHub again every ten minutes. If you already have a checkout you want used instead, `captain repo add <folder>` still works.
+
+ Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
 ### Captains and the reviewer
 
