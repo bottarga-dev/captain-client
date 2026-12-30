@@ -978,7 +978,7 @@ impl Engine {
 
         let busy: HashSet<&PathBuf> = self.runs.iter().map(|r| &r.folder).chain(self.sides.values().filter_map(|s| s.copy.as_ref().map(|(_, folder)| folder))).collect();
         // Copies made before there was a working folder lie in Captain's own folder.
-        let copies: Vec<PathBuf> = list(self.home.0.join("work")).chain(list(workspace.join("work"))).flat_map(list).filter(|folder| folder.is_dir() && !busy.contains(folder)).collect();
+        let copies: Vec<PathBuf> = list(self.home.0.join("work")).chain(list(workspace.join("work"))).flat_map(list).filter(|folder| ours(folder) && !busy.contains(folder)).collect();
         let (mut kept, mut removed) = (vec![], vec![]);
         for folder in copies {
             // Files that are not committed keep a copy whatever GitHub has, so it is not asked.
@@ -1094,6 +1094,12 @@ impl Engine {
             self.watcher.status(&self.shown);
         }
     }
+}
+
+/// Whether a folder is named as the copies are that this program makes. Anything else a person put there is left alone.
+fn ours(folder: &std::path::Path) -> bool {
+    let name = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    folder.is_dir() && (git::issue_of(name).is_some() || name.starts_with("review-"))
 }
 
 /// What a folder holds, or nothing if it cannot be read.

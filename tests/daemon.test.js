@@ -59,15 +59,21 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude, gh }));
 
   const add = async (title) => (await call("save_issue", { title, status: "todo" })).number;
-  const until = async (what, check) => {
-    for (let i = 0; i < 150; i++) {
+  const until = async (what, check, tries = 150) => {
+    for (let i = 0; i < tries; i++) {
       if (await check()) return;
       await new Promise((r) => setTimeout(r, 200));
     }
     throw new Error(`Not reached: ${what}\n${heard}`);
   };
   const status = async (n) => (await call("get_issue", { issue: n })).status;
-  const copies = () => (existsSync(join(home, "work/acme-web")) ? readdirSync(join(home, "work/acme-web")) : []);
+  // Copies are made in the working folder, from the repo the daemon fetched into it.
+  const copies = () => (existsSync(join(folder, "work/acme-web")) ? readdirSync(join(folder, "work/acme-web")) : []);
+  const copyOf = (n) => join(folder, "work/acme-web", copies().find((c) => c.startsWith(`DR-${n}-`)));
+  const fetched = join(folder, "repos/acme/web.git");
+  const branchOf = (n) => git("-C", fetched, "for-each-ref", "--format=%(refname:short)", `refs/heads/captain-local/DR-${n}-*`);
+  const kept = () => (existsSync(join(home, "status.json")) ? JSON.parse(readFileSync(join(home, "status.json"), "utf8")).kept : []);
+  const keptWhy = (n) => kept().find((k) => k.folder.includes(`/work/acme-web/DR-${n}-`))?.why;
   const pushed = (n) => git("-C", origin, "show", `captain/DR-${n}:work.txt`);
   const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
 
@@ -87,7 +93,20 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
   await until("the answer is used", async () => (await status(ask)) === "in_review");
   assert.equal(pushed(ask), "chose blue");
+  // Each run made a copy, and each copy went by itself once GitHub had its work.
+  assert.equal(readdirSync(home).filter((f) => f.startsWith("worked-in-")).length, 3);
   await until("the copies are removed", () => copies().length === 0);
+  assert.match(heard, new RegExp(`Removed the working copy of DR-${easy}\\.`));
+  assert.deepEqual(kept(), []);
+  // The branch of a run waits in the fetched repo while its issue is open.
+  assert.match(branchOf(easy), new RegExp(`^captain-local/DR-${easy}-\\w+$`));
+
+  // Work that GitHub does not have is never removed, and the person reads why it was kept.
+  const [unpushed, uncommitted] = [await add("Unpushed"), await add("Uncommitted")];
+  await until("a copy with a commit that was not pushed is kept", () => keptWhy(unpushed) === "1 commit was not pushed to GitHub");
+  await until("a copy with a file that is not committed is kept", () => keptWhy(uncommitted) === "1 file is not committed");
+  assert.equal(copies().length, 2);
+  assert.equal(readFileSync(join(copyOf(uncommitted), "notes.txt"), "utf8"), "not committed");
   assert.equal(readFileSync(join(clone, "readme.md"), "utf8"), "my own unsaved change");
 
   // A captain orders a column, on a machine whose owner allowed it. This one puts the newest first.
@@ -113,16 +132,33 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   };
   await call("set_reviewer", { project, machine: agent.id });
   await call("update_project", { id: project, approvals: { done: false } });
+  // The person pushes the one and tidies the other. The next look removes both, with nobody deleting a folder.
+  git("-C", copyOf(unpushed), "push", "-q", "origin", `HEAD:refs/heads/captain/DR-${unpushed}`);
+  rmSync(join(copyOf(uncommitted), "notes.txt"));
   const reviewed = await add("Easy");
   await until("the work is handed in", async () => (await status(reviewed)) === "in_review");
+  await until("copies that were kept go once their work is on GitHub", () => kept().length === 0 && copies().every((c) => c.startsWith("review-")));
+  assert.notEqual(branchOf(reviewed), "");
+  // Meanwhile the default branch moves on at GitHub.
+  git("clone", "-q", origin, join(box, "other"));
+  writeFileSync(join(box, "other", "more.txt"), "more");
+  git("-C", join(box, "other"), "add", "-A");
+  git("-C", join(box, "other"), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "second");
+  git("-C", join(box, "other"), "push", "-q", "origin", "HEAD:main");
   const head = git("-C", origin, "rev-parse", `captain/DR-${reviewed}`);
   await github("pull_request", { action: "opened", pull_request: { number: 21, html_url: "https://github.com/acme/web/pull/21", title: `DR-${reviewed} Easy`, body: "", state: "open", draft: false, merged: false, head: { ref: `captain/DR-${reviewed}`, sha: head }, user: { id: 424242, login: "bot" } } });
   await github("check_suite", { check_suite: { head_sha: head, status: "completed", conclusion: "success", app: { id: 5 } } });
-  await until("the reviewer approves and its machine merges", async () => (await status(reviewed)) === "done");
+  // The review and then the merge can each wait for one of the daemon's regular reports, half a minute apart.
+  await until("the reviewer approves and its machine merges", async () => (await status(reviewed)) === "done", 450);
   assert.equal(readFileSync(merged, "utf8").trim(), `pr merge 21 --repo acme/web --squash --match-head-commit ${head}`);
   const review = (await call("get_issue", { issue: reviewed })).review;
   assert.deepEqual([review.verdict, review.notes, review.merge], ["approve", `Read ${head.slice(0, 7)}: easy`, "done"]);
   await until("the reviewer's copy is removed", () => copies().length === 0);
+  // The merge finished the issue: its local branch goes, and the fetched repo's main is at GitHub's.
+  await until("the branch of the merged issue is removed", () => branchOf(reviewed) === "");
+  assert.equal(git("-C", fetched, "rev-parse", "main"), git("-C", origin, "rev-parse", "main"));
+  assert.notEqual(branchOf(easy), "");
+  assert.equal(git("-C", fetched, "worktree", "list").split("\n").length, 1);
 
   // When a milestone is finished, a release run plans the release and the machine publishes it: a draft first, then public.
   const milestone = (await call("save_milestone", { project, name: "First" })).id;

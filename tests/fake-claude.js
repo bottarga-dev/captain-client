@@ -57,7 +57,24 @@ const finish = async (summary) => {
 
 say({ type: "system", subtype: "init", session_id: conversation });
 say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/x/readme.md" } }] } });
+// Where each run worked, so the test can tell that copies were made at all.
+writeFileSync(join(process.env.CAPTAIN_HOME, `worked-in-${conversation}`), process.cwd());
 if (title === "Easy") await finish("easy");
+// Hands the issue in with a commit that never left this computer.
+if (title === "Unpushed") {
+  writeFileSync("work.txt", "unpushed");
+  execSync("git add -A && git -c user.name=t -c user.email=t@t commit -qm work");
+  await tool("finish_issue", { summary: "unpushed" });
+  end("Done");
+}
+// Pushes its work, and leaves a file behind that was never committed.
+if (title === "Uncommitted") {
+  writeFileSync("work.txt", "uncommitted");
+  execSync(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`);
+  writeFileSync("notes.txt", "not committed");
+  await tool("finish_issue", { summary: "uncommitted" });
+  end("Done");
+}
 if (title === "Ask") {
   if (resumed) await finish(`chose ${/The answer: (.*)/.exec(prompt)[1]}`);
   await tool("ask_human", { question: "Red or blue?" });
