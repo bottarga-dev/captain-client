@@ -177,7 +177,7 @@ pub fn disconnect(app: AppHandle, captain: State<Captain>, team: String) -> Answ
 #[tauri::command(async)]
 pub fn choose_folder(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
     captain.busy.store(true, Ordering::Relaxed);
-    let picked = app.dialog().file().set_title("Choose the folder agents work in").set_can_create_directories(true).blocking_pick_folder();
+    let picked = app.dialog().file().set_title("Choose the folder agents work in").set_directory(captain.home.config()?.workspace()).set_can_create_directories(true).blocking_pick_folder();
     captain.busy.store(false, Ordering::Relaxed);
     let shown = app.clone();
     let _ = app.run_on_main_thread(move || crate::show(&shown));
