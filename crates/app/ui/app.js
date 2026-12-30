@@ -153,6 +153,9 @@ function home() {
       el("span", { class: "grow wrap" }, none ? "Agents cannot start yet: no GitHub repo is linked to " + t.name + ". An admin of the team connects GitHub on its board." : t.name + ": " + t.problem),
       mine && btn(none ? "Open the board" : "Open Captain", () => open(mine, "board"))));
   }
+  if (look.notifications === "refused") out.push(el("div", { class: "band row" },
+    el("span", { class: "grow wrap" }, "This Mac does not show Captain's notifications, so you would miss it when an agent needs you."),
+    btn("Fix", () => go("settings"))));
   if (s.paused) out.push(el("div", { class: "band" }, s.running.length ? "Paused. Agents finish what they are doing, then take nothing new." : "Paused. Nothing new is taken."));
   if (asking.length) {
     out.push(el("button", { class: "need", on: { click: () => open(teamOf(asking[0]), "needs-me") } },
@@ -260,6 +263,21 @@ function toggle(label, hint, on, fn) {
     el("div", { class: "grow" }, el("div", { class: "label" }, label), hint && sub(hint, "wrap")), el("span", { class: "knob" }));
 }
 
+// Whether the Mac lets Captain's notifications through, which only the person can change, in System Settings.
+function allowance() {
+  const state = look.notifications, off = state === "refused";
+  const words = {
+    allowed: "This Mac shows Captain's notifications.",
+    refused: "This Mac is set not to show Captain's notifications, so you would miss it when an agent needs you. Allow them for Captain in System Settings.",
+    undecided: "This Mac has not asked you yet whether Captain may show notifications. Send a test and choose Allow.",
+  }[state] || "";
+  return [
+    words && el("div", { class: off ? "band row" : "row" }, el("span", { class: "grow wrap" + (off ? "" : " sub") }, words)),
+    look.notification_problem && sub("The last notification could not be shown: " + look.notification_problem, "wrap"),
+    el("div", { class: "row" }, btn("Send a test notification", () => ask("test_notification")), btn("Open System Settings", () => invoke("notification_settings").catch((why) => { error = String(why); draw(); }))),
+  ];
+}
+
 function settings() {
   return [
     sec(el("div", { class: "row" }, el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
@@ -272,7 +290,8 @@ function settings() {
         look.repos.map((r) => el("div", { class: "row" }, svg(ICONS.folder, "folder"),
           el("div", { class: "grow" }, el("div", { class: "label cut" }, r.name), el("div", { class: "sub cut", title: r.folder }, r.folder)),
           btn("Remove", () => ask("remove_repo", { name: r.name }))))),
-      sec(el("div", { class: "name" }, "Show a notification when"),
+      sec(el("div", { class: "name" }, "Notifications"), allowance(),
+        el("div", { class: "label" }, "Show a notification when"),
         NOTICES.map(([kind, label, hint]) => toggle(label, hint, !look.quiet.includes(kind), () => ask("notify", { kind, on: look.quiet.includes(kind) })))),
       sec(el("div", { class: "name" }, "On this computer"),
         toggle("Open Captain when I log in", "Agents are ready as soon as the computer is", look.at_login, () => ask("at_login", { on: !look.at_login })),
