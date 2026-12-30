@@ -4,7 +4,7 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, merge, now, release, repos, uuid};
+use crate::{Result, check, git, merge, now, release, repos, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -596,8 +596,18 @@ impl Engine {
                 return;
             }
         };
+        let team = self.teams[i].connection.team().to_string();
+        // An issue with no failed attempt is new, or a person let agents try again: its tests get all their tries.
+        if issue["attempts"].as_i64().unwrap_or(0) == 0 {
+            let _ = std::fs::remove_file(check::tally(&self.home, &team, &id));
+        }
+        let tests = check::plan(&folder).unwrap_or_else(|why| {
+            let _ = self.teams[i].client.call("log_activity", json!({ "session": session, "type": "error", "body": format!("No tests will run before the hand-in: {why}") }), None);
+            None
+        });
         self.runs.push(Run {
-            team: self.teams[i].connection.team().to_string(),
+            tests,
+            team,
             title: text(&issue["title"]),
             prompt: first_prompt(issue, &id, &default_branch, earlier) + &team_note(&claim["note"]).unwrap_or_default(),
             note_seen: claim["note"]["at"].as_i64().unwrap_or(0),
@@ -710,6 +720,7 @@ impl Engine {
                 resume: false,
                 prompt: &prompt,
                 limit,
+                settings: None,
             };
             let how = claude::run(&job, &stopper, |words| {
                 let _ = events.send(Event::Doing { session: id.clone(), words });
@@ -805,6 +816,14 @@ impl Engine {
                 return;
             }
         };
+        // Claude Code asks this program before the agent's hand-in goes through, and the repo's tests run then.
+        let settings = match check::settings(session, run.tests.as_ref()) {
+            Ok(settings) => settings,
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
         self.runs[at].started = true;
         self.save();
         let stopper = Stopper::default();
@@ -824,6 +843,7 @@ impl Engine {
                 resume: run.started,
                 prompt: &prompt,
                 limit,
+                settings: Some(&settings),
             };
             let how = claude::run(&job, &stopper, |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
@@ -855,6 +875,9 @@ impl Engine {
                 if handed_over && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
+                } else if let Some(why) = self.home.run_folder(session).ok().and_then(|folder| std::fs::read_to_string(check::gave_up_file(&folder)).ok()) {
+                    // The check before the hand-in gave the issue back itself, after the last failed try.
+                    self.watcher.notice(Notice::Failed { issue, title, why });
                 }
                 return self.drop_run(session);
             }

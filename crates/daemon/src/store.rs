@@ -79,6 +79,9 @@ pub struct Run {
     pub note_seen: i64,
     pub nudged: bool,
     pub since: i64,
+    /// How the repo is tested before the work is handed in. Nothing means it names no tests.
+    #[serde(default)]
+    pub tests: Option<crate::check::Tests>,
 }
 
 #[derive(Debug, Clone)]
