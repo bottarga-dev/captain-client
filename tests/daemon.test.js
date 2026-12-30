@@ -84,6 +84,10 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
 
   // A question ends the run, and the answer continues the same conversation.
   await until("the question arrives", async () => (await call("needs_me")).questions.length === 1);
+  // The computer shows the run as asking because Claude Code reported that Captain took the question.
+  const shown = () => JSON.parse(readFileSync(join(home, "status.json"), "utf8"));
+  await until("the run shows as asking", () => shown().waiting.some((r) => r.issue === `DR-${ask}` && r.asking));
+  assert.ok(shown().waiting.every((r) => r.asking === (r.issue === `DR-${ask}`)));
   await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
   await until("the answer is used", async () => (await status(ask)) === "in_review");
   assert.equal(pushed(ask), "chose blue");

@@ -1,7 +1,7 @@
 //! The loop that keeps the workers busy. One thread decides everything, runs report back to it.
 
 use crate::api::{Client, Fault};
-use crate::claude::{self, Ended, Job, Stopper};
+use crate::claude::{self, Ended, Job, Report, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
 use crate::{Result, git, merge, now, release, repos, uuid};
@@ -57,7 +57,7 @@ pub struct RunStatus {
     pub doing: String,
     /// The team's pages on the website, to link to.
     pub site: String,
-    /// It asked its owner something and waits for the answer.
+    /// It asked its owner something and waits for the answer. Claude Code reported that Captain took the question.
     pub asking: bool,
 }
 
@@ -78,7 +78,8 @@ pub enum Notice {
 pub enum Event {
     /// There may be work in this team.
     Wake(String),
-    Doing { session: String, words: String },
+    /// What Claude Code reports about a run in progress.
+    Said { session: String, report: Report },
     Ended { session: String, how: Ended },
     Merged { team: String, issue: String, outcome: merge::Outcome },
     Released { team: String, work: Value, outcome: std::result::Result<(), String> },
@@ -124,6 +125,8 @@ struct Active {
     stopper: Stopper,
     doing: String,
     since: i64,
+    /// Claude Code reported that Captain accepted the finished work.
+    handed_in: bool,
 }
 
 struct Engine {
@@ -286,9 +289,18 @@ impl Engine {
                     team.due = team.due.min(Instant::now() + SETTLE);
                 }
             }
-            Event::Doing { session, words } => {
-                if let Some(active) = self.active.get_mut(&session) {
-                    active.doing = words;
+            Event::Said { session, report } => {
+                let Some(active) = self.active.get_mut(&session) else { return true };
+                match report {
+                    Report::Doing(words) => active.doing = words,
+                    Report::HandedIn => active.handed_in = true,
+                    Report::Asked => {
+                        active.doing = "Waiting for an answer".into();
+                        if let Some(run) = self.runs.iter_mut().find(|r| r.session == session) {
+                            run.asking = true;
+                            self.save();
+                        }
+                    }
                 }
             }
             Event::Ended { session, how } => self.ended(&session, how),
@@ -612,6 +624,7 @@ impl Engine {
             started: false,
             answers_seen: 0,
             nudged: false,
+            asking: false,
             since: now(),
         });
         self.save();
@@ -692,7 +705,7 @@ impl Engine {
         let (url, team_id) = (self.teams[i].connection.url.clone(), side.team.clone());
         let Ok(run_folder) = self.home.run_folder(&id) else { return };
         let stopper = Stopper::default();
-        self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: doing.into(), since: now() });
+        self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: doing.into(), since: now(), handed_in: false });
         self.sides.insert(id.clone(), side);
         let events = self.events.clone();
         let (program, use_api_key) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key);
@@ -711,8 +724,8 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
-            let how = claude::run(&job, &stopper, |words| {
-                let _ = events.send(Event::Doing { session: id.clone(), words });
+            let how = claude::run(&job, &stopper, |report| {
+                let _ = events.send(Event::Said { session: id.clone(), report });
             });
             let _ = events.send(Event::Ended { session: id, how: how.unwrap_or_else(Ended::Account) });
         });
@@ -806,9 +819,11 @@ impl Engine {
             }
         };
         self.runs[at].started = true;
+        // A new turn: whatever it asked before has been answered or no longer matters.
+        self.runs[at].asking = false;
         self.save();
         let stopper = Stopper::default();
-        self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
+        self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now(), handed_in: false });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
         std::thread::spawn(move || {
@@ -825,8 +840,8 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
-            let how = claude::run(&job, &stopper, |words| {
-                let _ = events.send(Event::Doing { session: run.session.clone(), words });
+            let how = claude::run(&job, &stopper, |report| {
+                let _ = events.send(Event::Said { session: run.session.clone(), report });
             });
             // Not starting at all is about this computer, not about the issue.
             let how = how.unwrap_or_else(Ended::Account);
@@ -836,7 +851,7 @@ impl Engine {
 
     /// A turn is over. Captain knows whether the agent finished, asked something or just stopped.
     fn ended(&mut self, session: &str, how: Ended) {
-        self.active.remove(session);
+        let handed_in = self.active.remove(session).is_some_and(|a| a.handed_in);
         self.all_due();
         if let Some(side) = self.sides.remove(session) {
             return self.side_ended(session, side, how);
@@ -851,8 +866,8 @@ impl Engine {
             // Leave the run as it is. The next report decides.
             Err(Fault::Unreachable(_)) => return,
             Err(_) => {
-                let handed_over = client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|i| i["status"] == "in_review" || !i["handover"].is_null());
-                if handed_over && matches!(how, Ended::Finished(_)) {
+                // The claim is over. Claude Code reported whether that is because Captain accepted the work.
+                if handed_in && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
                 }
@@ -860,8 +875,16 @@ impl Engine {
             }
         };
         if state == "awaiting_input" {
-            self.said.insert(("question", issue.clone()));
-            return self.watcher.notice(Notice::Question { issue, title });
+            // Nothing to do until the answer comes. The person is told only of a question this turn was reported to ask.
+            if run.asking {
+                self.said.insert(("question", issue.clone()));
+                self.watcher.notice(Notice::Question { issue, title });
+            }
+            return;
+        }
+        if run.asking {
+            // Already answered, or the turn failed after it asked. Either way the run no longer waits for a person.
+            self.runs[at].asking = false;
         }
         let give_back = |note: String, failed: bool| {
             let _ = client.call("release_issue", json!({ "session": session, "note": note, "failed": failed }), None);
@@ -955,7 +978,7 @@ impl Engine {
                 since: active.map_or(r.since, |a| a.since),
                 doing: active.map_or("Waiting".into(), |a| a.doing.clone()),
                 site: team.map(|t| format!("{}/t/{}", t.connection.url, t.connection.slug)).unwrap_or_default(),
-                asking: active.is_none() && r.started && !self.resume.contains(&r.session) && team.is_some_and(|t| t.known),
+                asking: active.is_none() && r.asking,
             }
         };
         let status = Status {

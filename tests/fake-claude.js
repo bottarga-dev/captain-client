@@ -15,10 +15,19 @@ appendFileSync(memory, prompt + "\n");
 if (process.env.ANTHROPIC_API_KEY) throw new Error("The API key must not reach the agent");
 
 const say = (line) => console.log(JSON.stringify(line));
+// Each call and its answer are reported the way Claude Code 2.1.358 does it. The daemon learns from these lines, and
+// from nothing else, that a question was asked or the work handed in.
+let calls = 0;
 const tool = async (name, input) => {
+  const id = `toolu_${++calls}`;
+  say({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: `mcp__captain__${name}`, input }] }, parent_tool_use_id: null });
   const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input } }) });
   const { result } = await r.json();
-  if (result.isError) throw new Error(result.content[0].text);
+  if (result.isError) {
+    say({ type: "user", message: { role: "user", content: [{ type: "tool_result", content: result.content[0].text, is_error: true, tool_use_id: id }] }, parent_tool_use_id: null });
+    throw new Error(result.content[0].text);
+  }
+  say({ type: "user", message: { role: "user", content: [{ tool_use_id: id, type: "tool_result", content: result.content }] }, parent_tool_use_id: null });
   return JSON.parse(result.content[0].text);
 };
 const end = (text) => { say({ type: "result", subtype: "success", is_error: false, result: text }); process.exit(0); };

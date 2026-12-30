@@ -20,6 +20,25 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### How the daemon knows what an agent is doing
+
+The daemon never reads what Claude Code prints for a person. It starts Claude Code with `--output-format stream-json` and takes a run's state only from those reports and from the way the program ends:
+
+| What Claude Code reports | What you see |
+| --- | --- |
+| An `assistant` line with a tool call | The run is working, with a few words such as "Editing main.rs" |
+| A `user` line with the accepted answer to the `ask_human` tool | The run waits for you: "has a question for you" |
+| A `user` line with the accepted answer to the `finish_issue` tool | The work is handed in: "is ready for review" |
+| A `rate_limit_event` with the status `rejected`, or the error `rate_limit` on an `assistant` or `api_retry` line | The subscription limit is reached, and the daemon waits until the time the report gives |
+| The errors `authentication_failed`, `billing_error`, `oauth_org_not_allowed`, `account_on_hold`, `cloud_credential_error` | Claude Code cannot work on this computer |
+| The errors `server_error`, `overloaded` | Claude has a problem right now |
+| A `result` line without `is_error`, and exit status 0 | The turn is finished |
+| `session_state_changed` with the state `requires_action` | The run waits for an approval |
+
+A tool call that Captain refused changes nothing. The tests in `crates/daemon/src/claude.rs` read reports recorded from Claude Code 2.1.358, kept in `crates/daemon/src/reports`.
+
+The daemon needs Claude Code 2.1.259 or newer, the first version with `--permission-prompts none`. Reports that came later, such as the time a limit ends on a retry (2.1.348), are used when they are there.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.

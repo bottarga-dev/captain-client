@@ -78,6 +78,9 @@ pub struct Run {
     #[serde(default)]
     pub note_seen: i64,
     pub nudged: bool,
+    /// Claude Code reported that Captain took a question from the agent, and no later turn has started.
+    #[serde(default)]
+    pub asking: bool,
     pub since: i64,
 }
 
