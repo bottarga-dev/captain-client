@@ -51,7 +51,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const config = join(home, "config.json");
   // A stand-in for GitHub's program, which writes down what it was asked to merge.
   const gh = join(box, "gh"), merged = join(box, "merged.txt");
-  writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${merged}"\n`);
+  // The stand-in for gh writes down what it was asked, and keeps each release as a file that says whether it is a draft.
+  writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${merged}"\ncase "$1 $2" in\n"release view") cat "${box}/release-$3" 2>/dev/null || exit 1;;\n"release create") cat > "${box}/notes-$3"; echo true > "${box}/release-$3";;\n"release edit") echo false > "${box}/release-$3";;\nesac\n`);
   chmodSync(gh, 0o755);
   writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude, gh }));
 
@@ -116,6 +117,18 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const review = (await call("get_issue", { issue: reviewed })).review;
   assert.deepEqual([review.verdict, review.notes, review.merge], ["approve", `Read ${head.slice(0, 7)}: easy`, "done"]);
   await until("the reviewer's copy is removed", () => copies().length === 0);
+
+  // When a milestone is finished, a release run plans the release and the machine publishes it: a draft first, then public.
+  const milestone = (await call("save_milestone", { project, name: "First" })).id;
+  await call("save_issue", { issue: reviewed, milestone });
+  const release = async () => (await call("get_team")).projects[0].releases[0];
+  await until("the release is planned", async () => (await release())?.state === "waiting");
+  assert.deepEqual([(await release()).version, (await release()).repos.map((r) => r.name)], ["0.1.0", ["acme/web"]]);
+  await call("approve_release", { release: (await release()).id });
+  await until("the release is published", async () => (await release()).state === "published");
+  assert.deepEqual(readFileSync(merged, "utf8").trim().split("\n").filter((l) => /^release (create|edit)/.test(l)), ["release create v0.1.0 --repo acme/web --draft --title v0.1.0 --notes-file - --target main", "release edit v0.1.0 --repo acme/web --draft=false"]);
+  assert.equal(readFileSync(join(box, "notes-v0.1.0"), "utf8"), "## New\n- Easy");
+  assert.equal(readFileSync(join(box, "release-v0.1.0"), "utf8").trim(), "false");
 
   // Taking an issue back stops its agent.
   const slow = await add("Slow");

@@ -39,6 +39,13 @@ if (prompt.startsWith("You are the reviewer")) {
   await tool("save_review", found === "easy" ? { verdict: "approve", notes: `Read ${review.pull_request.commit.slice(0, 7)}: ${found}` } : { verdict: "send_back", notes: `Expected easy, found ${found}` });
   end("Reviewed");
 }
+// A release run: the first release is 0.1.0, and its notes list what was finished.
+if (prompt.startsWith("You plan the release")) {
+  if (!url.endsWith("?as=release")) throw new Error("A release run must ask for the release tools");
+  const release = await tool("get_release", {});
+  await tool("save_release", { version: release.last_version ? "9.9.9" : "0.1.0", reason: "First release", notes: "## New\n" + release.finished_issues.map((i) => `- ${i.title}`).join("\n") });
+  end("Planned");
+}
 const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
 
 const finish = async (summary) => {
