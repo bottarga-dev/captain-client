@@ -35,6 +35,10 @@ pub struct Captain {
     pub choices: Mutex<Choices>,
     /// Why the engine could not start, if it could not.
     pub trouble: Mutex<Option<String>>,
+    /// A sign-in that waits for the person to approve in the browser.
+    pub sign_in: Mutex<Option<captain_daemon::setup::SignIn>>,
+    /// Why the last sign-in did not finish.
+    pub sign_in_error: Mutex<Option<String>>,
     /// A dialog of ours is open, so losing focus must not close the window.
     pub busy: AtomicBool,
     /// When the window was last hidden. A click on the icon first takes the focus away and then arrives.
@@ -128,6 +132,8 @@ fn main() {
         status: Mutex::new(Status::default()),
         choices: Mutex::new(choices),
         trouble: Mutex::new(None),
+        sign_in: Mutex::new(None),
+        sign_in_error: Mutex::new(None),
         busy: AtomicBool::new(false),
         hidden: AtomicI64::new(0),
     };
@@ -141,6 +147,8 @@ fn main() {
         .manage(captain)
         .invoke_handler(tauri::generate_handler![
             commands::look,
+            commands::sign_in,
+            commands::cancel_sign_in,
             commands::connect,
             commands::disconnect,
             commands::choose_folder,

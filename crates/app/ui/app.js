@@ -96,7 +96,10 @@ async function ask(command, args) {
 }
 
 async function refresh() {
+  const waited = look && look.signing_in;
   try { look = await invoke("look"); } catch (why) { error = String(why); }
+  // A sign-in that the browser finished: show the agents.
+  if (waited && !look.signing_in && !look.sign_in_error && look.teams.length) page = "home";
   draw();
 }
 
@@ -177,33 +180,54 @@ function home() {
   return out;
 }
 
+let byHand = false;
 function setup() {
   const connected = look.teams.length > 0;
-  const address = el("input", { type: "text", value: draft.address || look.address || "", placeholder: "https://captain.example.com", spellcheck: "false", autocapitalize: "off", on: { input: (e) => (draft.address = e.target.value) } });
-  const token = el("input", { type: "password", value: draft.token, placeholder: "captain_…", spellcheck: "false", on: { input: (e) => (draft.token = e.target.value) } });
-  const connect = () => {
-    const args = { address: address.value.trim(), token: token.value.trim() };
-    if (!args.address || !args.token) { error = "Fill in the address and the token"; return draw(); }
-    draft.token = "";
-    ask("connect", args).then(() => { if (!error) go("home"); });
-  };
-  const website = () => invoke("open", { address: address.value.trim() }).catch((why) => { error = String(why); draw(); });
-  return [el("div", { class: "scroll" }, el("div", { class: "sec", style: { padding: "28px 24px", gap: "18px" } },
+  const checks = el("div", { class: "checks" },
+    el("div", { class: "row" }, svg(look.claude ? ICONS.check : ICONS.dash, look.claude ? "ok" : ""), el("span", { class: look.claude ? "" : "sub" }, look.claude ? "Claude Code found on this computer" : "Claude Code not found. Install it and sign in first")),
+    connected && el("div", { class: "row" }, svg(ICONS.check, "ok"), el("span", null, "Connected to " + look.teams.map((t) => t.name).join(", "))),
+    el("div", { class: "row" }, svg(ICONS.folder, "folder"), el("span", { class: "wrap" }, "Agents work in " + look.folder + " and fetch your team's repos there themselves. You can change the folder in Settings.")));
+  const frame = (...parts) => [el("div", { class: "scroll" }, el("div", { class: "sec", style: { padding: "28px 24px", gap: "18px" } },
     connected && el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
-    mark(64),
-    el("h2", { class: "big" }, "Connect this computer"),
-    el("p", { class: "lead" }, "On your Captain website, open Machines and add a machine. Paste the token it shows here."),
-    el("div", { class: "code" },
-      el("label", null, "Address of your Captain website", address),
-      el("label", null, "Token from the Machines page", token)),
-    error && el("p", { class: "error wrap" }, error),
-    btn(busy ? "Connecting…" : "Connect", connect, "pri wide"),
-    el("button", { class: "textlink", on: { click: website } }, "Open the website"),
-    el("div", { class: "checks" },
-      el("div", { class: "row" }, svg(look.claude ? ICONS.check : ICONS.dash, look.claude ? "ok" : ""), el("span", { class: look.claude ? "" : "sub" }, look.claude ? "Claude Code found on this computer" : "Claude Code not found. Install it and sign in first")),
-      connected && el("div", { class: "row" }, svg(ICONS.check, "ok"), el("span", null, "Connected to " + look.teams.map((t) => t.name).join(", "))),
-      el("div", { class: "row" }, svg(ICONS.folder, "folder"), el("span", { class: "wrap" }, "Agents work in " + look.folder + " and fetch your team's repos there themselves. You can change the folder in Settings."))),
+    mark(64), ...parts, checks,
     el("p", { class: "sub wrap" }, "Captain starts the tool you already use. It never sees your Claude sign-in.")))];
+  const problem = error || look.sign_in_error;
+
+  // Waiting for the person to approve in the browser.
+  if (look.signing_in) return frame(
+    el("h2", { class: "big" }, "Finish in your browser"),
+    el("p", { class: "lead" }, "Sign in with GitHub there, check that the page shows this code, and pick your team. This window finishes by itself."),
+    el("div", { class: "code", style: { textAlign: "center", fontSize: "22px", letterSpacing: "0.12em" } }, look.signing_in),
+    el("p", { class: "sub wrap" }, "No browser on this computer? Open " + look.sign_in_page.replace("https://", "") + " on any device and enter the code."),
+    btn("Cancel", () => ask("cancel_sign_in"), "wide"));
+
+  // By hand, for when the browser way does not work.
+  if (byHand) {
+    const address = el("input", { type: "text", value: draft.address || look.address || "https://captain.bottarga.dev", spellcheck: "false", autocapitalize: "off", on: { input: (e) => (draft.address = e.target.value) } });
+    const token = el("input", { type: "password", value: draft.token, placeholder: "captain_…", spellcheck: "false", on: { input: (e) => (draft.token = e.target.value) } });
+    const connect = () => {
+      const args = { address: address.value.trim(), token: token.value.trim() };
+      if (!args.address || !args.token) { error = "Fill in the address and the token"; return draw(); }
+      draft.token = "";
+      ask("connect", args).then(() => { if (!error) { byHand = false; go("home"); } });
+    };
+    return frame(
+      el("h2", { class: "big" }, "Connect with a token"),
+      el("p", { class: "lead" }, "On the Captain website, open Machines and add a machine. Paste the token it shows here."),
+      el("div", { class: "code" },
+        el("label", null, "Address of the Captain website", address),
+        el("label", null, "Token from the Machines page", token)),
+      error && el("p", { class: "error wrap" }, error),
+      btn(busy ? "Connecting…" : "Connect", connect, "pri wide"),
+      el("button", { class: "textlink", on: { click: () => { byHand = false; error = ""; draw(); } } }, "Sign in with GitHub instead"));
+  }
+
+  return frame(
+    el("h2", { class: "big" }, connected ? "Connect another team" : "Connect this computer"),
+    el("p", { class: "lead" }, "Your browser opens Captain. Sign in with GitHub there and pick your team. Nothing to copy or paste."),
+    problem && el("p", { class: "error wrap" }, problem),
+    btn(busy ? "Opening your browser…" : "Sign in with GitHub", () => ask("sign_in"), "pri wide"),
+    el("button", { class: "textlink", on: { click: () => { byHand = true; error = ""; draw(); } } }, "Paste a token instead"));
 }
 
 function toggle(label, hint, on, fn) {

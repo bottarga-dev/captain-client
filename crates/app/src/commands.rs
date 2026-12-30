@@ -6,7 +6,7 @@ use captain_daemon::summary::{self, Kind, Mood};
 use captain_daemon::{claude, now, setup, store};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
@@ -39,6 +39,10 @@ pub struct Look {
     repos: Vec<Repo>,
     quiet: Vec<Kind>,
     address: Option<String>,
+    /// The code of a sign-in that waits for approval on the website, and the page to enter it on from another device.
+    signing_in: Option<String>,
+    sign_in_page: Option<String>,
+    sign_in_error: Option<String>,
     at_login: bool,
     /// Claude Code was found on this computer.
     claude: bool,
@@ -67,6 +71,9 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
         quiet: choices.quiet.into_iter().collect(),
         address: choices.address,
+        signing_in: captain.sign_in.lock().unwrap().as_ref().map(|s| s.code.clone()),
+        sign_in_page: captain.sign_in.lock().unwrap().as_ref().map(|s| s.anywhere.clone()),
+        sign_in_error: captain.sign_in_error.lock().unwrap().clone(),
         at_login: app.autolaunch().is_enabled().unwrap_or(false),
         claude: found_claude(config.claude.as_deref()),
         trouble: captain.trouble.lock().unwrap().clone(),
@@ -81,6 +88,62 @@ fn keep(captain: &Captain) -> Answer<()> {
 
 #[tauri::command]
 pub fn look(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    see(&app, &captain)
+}
+
+/// Opens the browser on Captain's own site, where the person signs in with GitHub and approves this computer.
+/// Then asks every two seconds, for ten minutes, whether they have. The page never sees a token.
+#[tauri::command(async)]
+pub fn sign_in(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    let started = setup::sign_in(&setup::site())?;
+    app.opener().open_url(&started.page, None::<&str>).map_err(|e| e.to_string())?;
+    *captain.sign_in.lock().unwrap() = Some(started.clone());
+    *captain.sign_in_error.lock().unwrap() = None;
+    let waiting = app.clone();
+    std::thread::spawn(move || {
+        let app = waiting;
+        let captain = app.state::<Captain>();
+        let mine = || captain.sign_in.lock().unwrap().as_ref().is_some_and(|s| s.verifier == started.verifier);
+        let mut done = Err("Nobody approved in ten minutes. Press Sign in again".to_string());
+        for _ in 0..300 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if !mine() {
+                // Cancelled, or started again.
+                return;
+            }
+            match setup::finish_sign_in(&captain.home, &started) {
+                Ok(None) => continue,
+                Ok(Some((connection, _))) => {
+                    captain.choices.lock().unwrap().address = Some(connection.url);
+                    done = keep(&captain);
+                }
+                Err(why) => done = Err(why),
+            }
+            break;
+        }
+        if !mine() {
+            return;
+        }
+        *captain.sign_in.lock().unwrap() = None;
+        match done {
+            Ok(()) => {
+                captain.wake(&app);
+                captain.tell(Event::Reload);
+                tray::refresh(&app);
+            }
+            Err(why) => *captain.sign_in_error.lock().unwrap() = Some(why),
+        }
+        let shown = app.clone();
+        let _ = app.run_on_main_thread(move || crate::show(&shown));
+    });
+    see(&app, &captain)
+}
+
+/// Stops waiting for a sign-in.
+#[tauri::command]
+pub fn cancel_sign_in(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    *captain.sign_in.lock().unwrap() = None;
+    *captain.sign_in_error.lock().unwrap() = None;
     see(&app, &captain)
 }
 

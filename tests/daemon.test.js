@@ -166,3 +166,29 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await until("the machine notices", () => heard.includes("no longer connected to the team"));
   await stop();
 }, { timeout: 180_000 });
+
+test("a computer connects by signing in on the website, with nothing to paste", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  const ada = await signIn("browser");
+  const { slug } = (await ada.send("/api/teams", { name: "Harbour", issue_key: "HA" })).data;
+  const fresh = join(box, "signed in");
+  mkdirSync(fresh);
+  const connecting = spawn(program, ["connect"], { env: { ...env, CAPTAIN_HOME: fresh, CAPTAIN_SITE: SITE }, stdio: ["ignore", "pipe", "inherit"] });
+  let said = "";
+  connecting.stdout.on("data", (d) => (said += d));
+  const ended = new Promise((done) => connecting.on("exit", done));
+
+  // The program shows a short code and where to enter it. A person does that on any device, signed in.
+  for (let i = 0; i < 100 && !/enter the code \S+\s/.test(said); i++) await new Promise((r) => setTimeout(r, 100));
+  const [, code] = said.match(/enter the code ([A-Z]{4}-[A-Z]{4})/);
+  assert.ok(said.includes(`${SITE}/link\n`));
+  assert.ok((await ada.send(`/api/link/${code}`)).data.name);
+  assert.equal((await ada.send("/api/link", { code, team: slug })).status, 200);
+
+  assert.equal(await ended, 0);
+  assert.match(said, /Connected to Harbour as /);
+  const team = await ada.call(slug, "get_team");
+  assert.equal(team.agents.filter((a) => a.machine).length, 1);
+  const kept = JSON.parse(readFileSync(join(fresh, "config.json"), "utf8")).teams;
+  assert.deepEqual(kept.map((t) => [t.name, t.url]), [["Harbour", SITE]]);
+});

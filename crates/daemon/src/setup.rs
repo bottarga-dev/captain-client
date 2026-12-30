@@ -75,3 +75,68 @@ pub fn remove_repo(home: &Home, name: &str) -> Result<bool> {
     home.save_config(&config)?;
     Ok(config.repos.len() < before)
 }
+
+/// Where Captain lives. `CAPTAIN_SITE` names another address, for development.
+pub fn site() -> String {
+    std::env::var("CAPTAIN_SITE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://captain.bottarga.dev".into())
+}
+
+/// What this computer is called, as its owner named it.
+pub fn computer_name() -> String {
+    let ask = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().ok()?;
+        let name: String = String::from_utf8_lossy(&out.stdout).trim().chars().filter(|c| !c.is_control()).take(50).collect();
+        (out.status.success() && !name.is_empty()).then_some(name)
+    };
+    ask("scutil", &["--get", "ComputerName"]).or_else(|| ask("hostname", &[])).map(|n| n.trim_end_matches(".local").to_string()).unwrap_or_else(|| "This computer".into())
+}
+
+/// A sign-in under way. The person confirms `code` on the website, from this computer's browser (`page`) or from
+/// any other device (`anywhere`). Only this computer holds `verifier`.
+#[derive(Debug, Clone)]
+pub struct SignIn {
+    pub site: String,
+    pub verifier: String,
+    pub page: String,
+    pub anywhere: String,
+    pub code: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn web() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).http_status_as_error(false).max_redirects(0).build().into()
+}
+
+fn post(url: String, body: serde_json::Value) -> Result<(u16, serde_json::Value)> {
+    let mut response = web().post(url).header("content-type", "application/json").send(body.to_string()).map_err(|e| format!("Captain did not answer: {e}"))?;
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    Ok((response.status().as_u16(), serde_json::from_str(&text).unwrap_or_default()))
+}
+
+fn said(status: u16, answer: &serde_json::Value) -> String {
+    answer["error"]["message"].as_str().map_or_else(|| format!("Captain answered {status}"), str::to_string)
+}
+
+/// Starts a sign-in: Captain gets this computer's name and the hash of a secret, and gives a short code for a person to confirm.
+pub fn sign_in(site: &str) -> Result<SignIn> {
+    use sha2::Digest;
+    let site = check_address(site)?;
+    let verifier = hex(&crate::random_bytes()) + &hex(&crate::random_bytes());
+    let challenge = hex(&sha2::Sha256::digest(verifier.as_bytes()));
+    let (status, answer) = post(format!("{site}/api/machine/link/start"), json!({ "challenge": challenge, "name": computer_name() }))?;
+    let code = answer["code"].as_str().filter(|c| status == 200 && c.len() == 9 && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')).ok_or_else(|| said(status, &answer))?.to_string();
+    Ok(SignIn { page: format!("{site}/link/{code}"), anywhere: format!("{site}/link"), site, verifier, code })
+}
+
+/// Asks once whether the person has approved. `None` means not yet. On approval the team is remembered, as after a pasted token.
+pub fn finish_sign_in(home: &Home, sign_in: &SignIn) -> Result<Option<(Connection, String)>> {
+    let (status, answer) = post(format!("{}/api/machine/link", sign_in.site), json!({ "verifier": sign_in.verifier }))?;
+    match (status, answer["token"].as_str()) {
+        (200, Some(token)) => connect(home, &sign_in.site, token).map(Some),
+        (200, None) | (429, _) => Ok(None),
+        _ => Err(said(status, &answer)),
+    }
+}
