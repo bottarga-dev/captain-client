@@ -5,6 +5,7 @@ pub mod api;
 pub mod claude;
 pub mod engine;
 pub mod git;
+pub mod merge;
 pub mod setup;
 pub mod summary;
 pub mod usage;

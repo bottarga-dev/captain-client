@@ -62,6 +62,23 @@ pub fn prepare(repo: &Path, folder: &Path, local_branch: &str, issue: &str, defa
     Ok(found)
 }
 
+/// A copy of the repo at one commit of a pull request, for a reviewer to read. Nothing is committed in it.
+pub fn review_copy(repo: &Path, folder: &Path, branch: &str, head: &str) -> Result<()> {
+    // Both come from Captain and end up in a command, so they must look like what they are.
+    if head.len() < 7 || !head.chars().all(|c| c.is_ascii_hexdigit()) || branch.starts_with('-') || branch.contains([' ', ':', '\\']) {
+        return Err("The pull request's branch or commit has an unusual name".into());
+    }
+    git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")])?;
+    std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(|e| e.to_string())?;
+    git(repo, &["worktree", "add", "--quiet", "--detach", folder.to_str().ok_or("The folder name is not plain text")?, head]).map(|_| ())
+}
+
+/// Removes a reviewer's copy. It holds no work of anyone's, so whatever a review left in it goes too.
+pub fn remove_review_copy(repo: &Path, folder: &Path) {
+    let _ = git(repo, &["worktree", "remove", "--force", folder.to_str().unwrap_or_default()]);
+    let _ = git(repo, &["worktree", "prune"]);
+}
+
 /// Removes the copy, but only if everything in it is also on GitHub. Says whether it was removed.
 pub fn clean_up(repo: &Path, folder: &Path, local_branch: &str) -> Result<bool> {
     if !folder.exists() {
