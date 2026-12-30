@@ -78,6 +78,9 @@ pub struct Run {
     #[serde(default)]
     pub note_seen: i64,
     pub nudged: bool,
+    /// It asked a person something and no process runs for it. Its worker is free until the answer comes.
+    #[serde(default)]
+    pub asking: bool,
     pub since: i64,
 }
 
