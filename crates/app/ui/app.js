@@ -176,17 +176,33 @@ function home() {
       queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
   }
   if (s.kept.length) scroll.append(sec(el("div", { class: "label" }, "Work that is not on GitHub"), sub("Kept for you to check and delete:", "wrap"), s.kept.map((path) => sub(path, "wrap"))));
+  scroll.append(sec(workspace()));
   out.push(scroll, foot());
   return out;
 }
 
 let byHand = false;
+
+// The one folder agents work in, shown wherever a person decides about it, with the Mac's own folder window behind Change.
+let moved = "";
+function changeFolder() {
+  const before = look.folder;
+  ask("choose_folder").then(() => { if (look.folder !== before) { moved = before; draw(); } });
+}
+function workspace(hint) {
+  return [
+    el("div", { class: "row" }, svg(ICONS.folder, "folder"),
+      el("div", { class: "grow" }, el("div", { class: "sub" }, "Workspace folder"), el("div", { class: "label cut", title: look.folder }, look.folder)),
+      btn("Change…", changeFolder)),
+    moved ? sub("Agents now work in the new folder. Nothing was moved or deleted: what is in " + moved + " stays there, agents that are running finish where they started, and repos are fetched again into the new folder when they are next needed.", "wrap")
+      : hint && sub(hint, "wrap")];
+}
 function setup() {
   const connected = look.teams.length > 0;
   const checks = el("div", { class: "checks" },
     el("div", { class: "row" }, svg(look.claude ? ICONS.check : ICONS.dash, look.claude ? "ok" : ""), el("span", { class: look.claude ? "" : "sub" }, look.claude ? "Claude Code found on this computer" : "Claude Code not found. Install it and sign in first")),
     connected && el("div", { class: "row" }, svg(ICONS.check, "ok"), el("span", null, "Connected to " + look.teams.map((t) => t.name).join(", "))),
-    el("div", { class: "row" }, svg(ICONS.folder, "folder"), el("span", { class: "wrap" }, "Agents work in " + look.folder + " and fetch your team's repos there themselves. You can change the folder in Settings.")));
+    workspace("Agents fetch your team's repos into this folder themselves and work only inside it. Keep it, or pick any folder you like."));
   const frame = (...parts) => [el("div", { class: "scroll" }, el("div", { class: "sec", style: { padding: "28px 24px", gap: "18px" } },
     connected && el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
     mark(64), ...parts, checks,
@@ -242,9 +258,7 @@ function settings() {
     el("div", { class: "scroll" },
       error && el("div", { class: "band bad wrap" }, error),
       sec(el("div", null, el("div", { class: "name" }, "Working folder"), sub("Agents fetch your team's repos into this folder and work only inside it. Each issue gets its own copy, and your other files are never touched.", "wrap")),
-        el("div", { class: "row" }, svg(ICONS.folder, "folder"),
-          el("div", { class: "grow" }, el("div", { class: "label cut", title: look.folder }, look.folder)),
-          btn("Change", () => ask("choose_folder")))),
+        workspace()),
       look.repos.length > 0 && sec(el("div", null, el("div", { class: "name" }, "Repos you already had"), sub("Used in place of fetching them. Remove one and it is fetched into the working folder.", "wrap")),
         look.repos.map((r) => el("div", { class: "row" }, svg(ICONS.folder, "folder"),
           el("div", { class: "grow" }, el("div", { class: "label cut" }, r.name), el("div", { class: "sub cut", title: r.folder }, r.folder)),
