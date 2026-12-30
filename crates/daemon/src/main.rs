@@ -8,7 +8,8 @@ use std::path::Path;
 
 const HELP: &str = "captain runs your agents on this computer.
 
-  captain connect <address>        Connect to a team. Paste the token from the Machines page
+  captain connect                  Connect to a team: shows a code to confirm on the website, from any device
+  captain connect <address>        The same by hand. Paste the token from the Machines page
   captain folder <folder>          Choose the folder agents work in. Without it they use Captain in your home folder
   captain repo add <folder>        Optional: use a repo you already have here, in place of fetching it
   captain repo remove <owner/name>
@@ -20,6 +21,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
+        ["connect"] => sign_in(),
         ["connect", address] => connect(address),
         ["folder", folder] => Home::open().and_then(|home| setup::set_folder(&home, Path::new(folder))).map(|folder| println!("Agents now work in {}. Repos are fetched into it when an issue needs them.", folder.display())),
         ["repo", "add", folder] => add_repo(folder, None),
@@ -36,6 +38,23 @@ fn main() {
         eprintln!("{why}");
         std::process::exit(1);
     }
+}
+
+fn sign_in() -> Result<()> {
+    let home = Home::open()?;
+    let started = setup::sign_in(&setup::site())?;
+    println!("To connect this computer, open this page on any device and sign in with GitHub:\n\n  {}\n\nand enter the code {}\n\nWaiting for you to approve there. The code lasts ten minutes.", started.anywhere, started.code);
+    // On a computer with a screen the page opens by itself, with the code filled in. On a server nothing happens.
+    let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&started.page).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if let Some((connection, machine)) = setup::finish_sign_in(&home, &started)? {
+            println!("Connected to {} as {machine}.", connection.name);
+            println!("Agents work in {}, and fetch the team's repos into it themselves. Start them with: captain run", home.config()?.workspace().display());
+            return Ok(());
+        }
+    }
+    Err("Nobody approved in ten minutes. Run captain connect again".into())
 }
 
 fn connect(address: &str) -> Result<()> {
