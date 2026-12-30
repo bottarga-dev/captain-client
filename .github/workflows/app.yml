@@ -1,0 +1,36 @@
+name: Mac app
+# Builds the menu bar app. Mac runners cost ten times a Linux one on a private repo, so this runs
+# only when the app itself changes or when someone starts it by hand.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["crates/app/**", ".github/workflows/app.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            crates/app/target
+          key: app-mac-${{ hashFiles('crates/app/Cargo.lock') }}
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npx --yes @tauri-apps/cli@2 build
+        working-directory: crates/app
+      - run: ditto -c -k --keepParent crates/app/target/release/bundle/macos/Captain.app Captain-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Captain-mac
+          path: Captain-mac.zip
+          retention-days: 14

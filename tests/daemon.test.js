@@ -1,0 +1,123 @@
+// The real daemon against the real Captain Worker and a real git repo, with a stand-in for Claude Code.
+// It needs a checkout of the captain repo, with `npm ci` and `npm run build:web` done in it:
+//   CAPTAIN_SERVER=../captain node --test tests/*.test.js
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { after, test } from "node:test";
+
+const here = process.cwd(), server = process.env.CAPTAIN_SERVER && resolve(process.env.CAPTAIN_SERVER);
+const fakeClaude = resolve("tests/fake-claude.js");
+// The Worker's own test helper starts it, and expects to run from inside the captain checkout.
+if (server) process.chdir(server);
+const { SITE, signIn } = server ? await import(pathToFileURL(join(server, "tests/site.js")).href) : {};
+
+const box = mkdtempSync(join(tmpdir(), "captain-daemon-")), home = join(box, "home"), origin = join(box, "origin.git"), clone = join(box, "clone");
+const env = { ...process.env, CAPTAIN_HOME: home, ANTHROPIC_API_KEY: "must-not-leak" };
+const program = resolve(here, process.env.CARGO_TARGET_DIR ?? "target", "debug/captain");
+const captain = (args, input = "") => execFileSync(program, args, { env, input, encoding: "utf8" });
+const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+let daemon, heard = "";
+const start = () => {
+  daemon = spawn(program, ["run"], { env });
+  for (const s of [daemon.stdout, daemon.stderr]) s.on("data", (d) => (heard += d));
+};
+const stop = () => new Promise((done) => { daemon.on("exit", done); daemon.kill("SIGTERM"); });
+after(() => { daemon?.kill("SIGKILL"); rmSync(box, { recursive: true, force: true, maxRetries: 5 }); });
+
+test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  git("init", "-q", "--bare", "-b", "main", origin);
+  git("clone", "-q", origin, clone);
+  writeFileSync(join(clone, "readme.md"), "hello");
+  git("-C", clone, "add", "-A");
+  git("-C", clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
+  git("-C", clone, "push", "-q", "origin", "HEAD:main");
+  writeFileSync(join(clone, "readme.md"), "my own unsaved change");
+
+  const ada = await signIn("driver");
+  const { slug } = (await ada.send("/api/teams", { name: "Drive", issue_key: "DR" })).data;
+  const call = (op, input) => ada.call(slug, op, input);
+  await call("link_repo", { id: 1 });
+  await call("create_project", { name: "P", repos: [1] });
+  const { token, agent } = await call("create_machine", { name: "laptop" });
+  mkdirSync(home);
+  assert.match(captain(["connect", SITE], token), /Connected to Drive as laptop/);
+  captain(["repo", "add", clone, "--name", "acme/web"]);
+  const config = join(home, "config.json");
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude }));
+
+  const add = async (title) => (await call("save_issue", { title, status: "todo" })).number;
+  const until = async (what, check) => {
+    for (let i = 0; i < 150; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`Not reached: ${what}\n${heard}`);
+  };
+  const status = async (n) => (await call("get_issue", { issue: n })).status;
+  const copies = () => (existsSync(join(home, "work/acme-web")) ? readdirSync(join(home, "work/acme-web")) : []);
+  const pushed = (n) => git("-C", origin, "show", `captain/DR-${n}:work.txt`);
+  const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
+
+  const [easy, ask, forgetful] = [await add("Easy"), await add("Ask"), await add("Forgetful")];
+  start();
+  await until("the easy issue is in review", async () => (await status(easy)) === "in_review");
+  assert.equal(pushed(easy), "easy");
+  await until("the machine shows as online", async () => (await machine()).online);
+  await until("an agent that stops too early is reminded once", async () => (await status(forgetful)) === "in_review");
+
+  // A question ends the run, and the answer continues the same conversation.
+  await until("the question arrives", async () => (await call("needs_me")).questions.length === 1);
+  await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
+  await until("the answer is used", async () => (await status(ask)) === "in_review");
+  assert.equal(pushed(ask), "chose blue");
+  await until("the copies are removed", () => copies().length === 0);
+  assert.equal(readFileSync(join(clone, "readme.md"), "utf8"), "my own unsaved change");
+
+  // A captain orders a column, on a machine whose owner allowed it. This one puts the newest first.
+  const project = (await call("get_team")).projects[0].id;
+  await call("update_agent", { id: agent.id, captains: true });
+  await call("set_captain", { project, status: "backlog", machine: agent.id });
+  const backlog = [];
+  for (const title of ["One", "Two", "Three"]) backlog.push((await call("save_issue", { title })).number);
+  await call("reorder_now", { project, status: "backlog" });
+  const placed = async () => (await call("get_team")).issues.filter((i) => backlog.includes(i.number)).sort((a, b) => a.position - b.position);
+  await until("the captain saves its order", async () => (await placed()).every((i) => i.position !== null));
+  assert.deepEqual((await placed()).map((i) => i.title), ["Three", "Two", "One"]);
+  assert.equal((await placed())[0].position_reason, "Newest first: Three");
+  assert.equal((await call("get_team")).projects[0].captains.backlog.last_note, "Reversed Backlog");
+
+  // Taking an issue back stops its agent.
+  const slow = await add("Slow");
+  await until("the slow issue starts", () => heard.includes(`DR-${slow} Slow`));
+  await call("take_back", { issue: slow });
+  await call("move_issue", { issue: slow, status: "backlog" });
+  await until("the agent is stopped", () => /0 of 3 workers busy/.test(captain(["status"])));
+  assert.equal(await status(slow), "backlog");
+
+  // Stopping the daemon keeps the claim, and the next start goes on where it was.
+  const again = await add("Slow");
+  await until("the second slow issue starts", () => heard.includes(`DR-${again} Slow`));
+  await stop();
+  assert.equal((await machine()).online, false);
+  assert.equal(await status(again), "in_progress");
+  assert.match(captain(["status"]), /not running|0 of/);
+  start();
+  await until("it goes on after a restart", async () => (await status(again)) === "in_review");
+  assert.equal(pushed(again), "continued");
+
+  // A plan limit gives the issue back without blaming it, and the machine waits.
+  const limit = await add("Limit");
+  await until("the machine pauses", async () => (await machine()).paused_until > Date.now());
+  const after = await call("get_issue", { issue: limit });
+  assert.deepEqual([after.status, after.attempts], ["todo", 0]);
+
+  // A removed machine stops on its own.
+  await call("revoke_agent", { id: agent.id });
+  await until("the machine notices", () => heard.includes("no longer connected to the team"));
+  await stop();
+}, { timeout: 180_000 });

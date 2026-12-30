@@ -1,0 +1,8 @@
+{
+  "name": "captain-client",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "cargo test --workspace && node --test tests/*.test.js"
+  }
+}

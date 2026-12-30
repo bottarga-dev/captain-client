@@ -1,0 +1,143 @@
+//! What the daemon keeps on disk: which teams and repos it serves, and the runs it has open.
+
+use crate::Result;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub teams: Vec<Connection>,
+    pub repos: Vec<Repo>,
+    /// The program to start. Empty means `claude`.
+    pub claude: Option<String>,
+    /// Runs use your subscription. Set this to use the API key in your environment instead.
+    pub use_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Connection {
+    pub url: String,
+    pub token: String,
+    pub name: String,
+    /// The team's place on the website, for links.
+    #[serde(default)]
+    pub slug: String,
+    /// What this computer is called in the team.
+    #[serde(default)]
+    pub machine: String,
+}
+
+impl Connection {
+    /// The part of the token that names the team. Safe to store and compare.
+    pub fn team(&self) -> &str {
+        self.token.split('_').nth(1).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Repo {
+    /// `owner/name` on GitHub.
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// One claimed issue. It outlives the process that works on it, so work continues after a restart or an answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub session: String,
+    pub team: String,
+    pub issue: String,
+    pub title: String,
+    pub repo: String,
+    pub repo_path: PathBuf,
+    pub folder: PathBuf,
+    pub local_branch: String,
+    pub claim_token: String,
+    pub conversation: String,
+    /// The first prompt, needed again only if the conversation never started.
+    pub prompt: String,
+    pub started: bool,
+    pub answers_seen: usize,
+    pub nudged: bool,
+    pub since: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Home(pub PathBuf);
+
+impl Home {
+    pub fn open() -> Result<Self> {
+        let folder = match std::env::var_os("CAPTAIN_HOME") {
+            Some(folder) => PathBuf::from(folder),
+            None => std::env::home_dir().ok_or("This computer has no home folder")?.join(".captain"),
+        };
+        Self::at(folder)
+    }
+    pub fn at(folder: PathBuf) -> Result<Self> {
+        make_private_folder(&folder)?;
+        Ok(Self(folder))
+    }
+    pub fn config(&self) -> Result<Config> {
+        read(&self.0.join("config.json"))
+    }
+    pub fn save_config(&self, config: &Config) -> Result<()> {
+        write(&self.0.join("config.json"), config)
+    }
+    pub fn runs(&self) -> Result<Vec<Run>> {
+        read(&self.0.join("runs.json"))
+    }
+    pub fn save_runs(&self, runs: &[Run]) -> Result<()> {
+        write(&self.0.join("runs.json"), &runs)
+    }
+    /// Holds the log and the connection file of one run.
+    pub fn run_folder(&self, session: &str) -> Result<PathBuf> {
+        let folder = self.0.join("runs").join(session);
+        make_private_folder(&folder)?;
+        Ok(folder)
+    }
+    /// Only one daemon may work from this folder. The lock ends with the process, also after a crash.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+    pub fn lock(&self) -> Result<File> {
+        let file = File::create(self.0.join("lock")).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|_| "Captain is already running on this computer".to_string())?;
+        Ok(file)
+    }
+}
+
+fn make_private_folder(folder: &Path) -> Result<()> {
+    fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Writes a file that only this person can read, in one step, so that a crash never leaves half of it.
+pub fn write<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    let text = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let draft = path.with_extension("draft");
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&draft)
+        .and_then(|mut f| f.write_all(&text).and_then(|_| f.sync_all()))
+        .and_then(|_| fs::rename(&draft, path))
+        .map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
