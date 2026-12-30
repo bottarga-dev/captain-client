@@ -120,6 +120,16 @@ mod tests {
         assert!(unknown(ask("gh", "acme/web", "--help")));
     }
 
+    /// Against GitHub itself, with this computer's sign-in: `CAPTAIN_TEST_BRANCH=owner/name:branch cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn github_answers_about_a_real_branch() {
+        let named = std::env::var("CAPTAIN_TEST_BRANCH").expect("set CAPTAIN_TEST_BRANCH to owner/name:branch");
+        let (repo, branch) = named.split_once(':').unwrap();
+        let found = ask(&crate::merge::find(), repo, branch);
+        println!("{repo} {branch}: {found:?}\n{:?}", warning(repo, branch, &found));
+    }
+
     #[test]
     fn the_warning_names_the_repo_and_what_is_missing() {
         let said = warning("acme/web", "main", &Found::Open { force_pushes: true, direct_pushes: true }).unwrap();
