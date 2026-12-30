@@ -112,7 +112,7 @@ fn describe(status: &Status) -> Vec<String> {
     }
     lines.extend(status.problem.iter().cloned());
     if !status.kept.is_empty() {
-        lines.push(format!("Copies with work that is not on GitHub, yours to check and delete:\n  {}", status.kept.join("\n  ")));
+        lines.push(format!("Copies with work that is not on GitHub, yours to check and delete:\n  {}", status.kept.iter().map(|k| format!("{}: {}", k.folder, k.why)).collect::<Vec<_>>().join("\n  ")));
     }
     lines
 }

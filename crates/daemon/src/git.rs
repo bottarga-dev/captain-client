@@ -1,6 +1,7 @@
 //! Gives each run its own copy of the repo, beside the person's own files and without touching them.
 
 use crate::Result;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,6 +9,8 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(folder)
+        // Give up on a line that carries nothing, instead of waiting for ever.
+        .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"])
         .args(args)
         // Fail instead of waiting for a password nobody can type.
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -79,31 +82,204 @@ pub fn remove_review_copy(repo: &Path, folder: &Path) {
     let _ = git(repo, &["worktree", "prune"]);
 }
 
-/// Removes the copy, but only if everything in it is also on GitHub. Says whether it was removed.
-pub fn clean_up(repo: &Path, folder: &Path, local_branch: &str) -> Result<bool> {
-    if !folder.exists() {
-        let _ = git(repo, &["worktree", "prune"]);
-        return Ok(true);
+/// The repo a copy belongs to, as git names it: the folder of a repo without files, or the `.git` folder of an ordinary one.
+pub fn home(folder: &Path) -> Result<PathBuf> {
+    let found = git(folder, &["rev-parse", "--git-common-dir"])?;
+    folder.join(found).canonicalize().map_err(|e| e.to_string())
+}
+
+/// Asks GitHub what it has now, so that nothing is decided from what this computer remembers.
+/// A repo the daemon fetched itself also gets its default branch moved to GitHub's.
+/// Gives back the last commit of every pull request: GitHub keeps those after their branch is deleted.
+pub fn refresh(repo: &Path, default_branch: Option<&str>) -> Result<HashSet<String>> {
+    git(repo, &["fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
+    if let Some(branch) = default_branch
+        && git(repo, &["rev-parse", "--is-bare-repository"]).is_ok_and(|bare| bare == "true")
+    {
+        // git refuses this while a copy has the branch checked out, which is right.
+        let _ = git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/heads/{branch}")]);
     }
-    let changed = !git(folder, &["status", "--porcelain"])?.is_empty();
-    let pushed = !git(folder, &["branch", "--remotes", "--contains", "HEAD"])?.is_empty();
-    if changed || !pushed {
-        return Ok(false);
+    let pulls = git(repo, &["ls-remote", "origin", "refs/pull/*/head"]).unwrap_or_default();
+    Ok(pulls.lines().filter_map(|line| line.split_whitespace().next()).map(str::to_string).collect())
+}
+
+/// Whether GitHub had this commit when `refresh` last asked: in a branch, or as the last commit of a pull request.
+fn on_github(repo: &Path, commit: &str, pulls: &HashSet<String>) -> bool {
+    pulls.contains(commit) || git(repo, &["for-each-ref", "--count=1", "--contains", commit, "refs/remotes/origin"]).is_ok_and(|found| !found.is_empty())
+}
+
+fn count(n: usize, one: &str, more: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {more}") }
+}
+
+/// Why a copy cannot go although GitHub was not asked: it has files that are not committed.
+pub fn uncommitted(folder: &Path) -> Result<Option<String>> {
+    let changed = git(folder, &["status", "--porcelain"])?.lines().count();
+    Ok((changed > 0).then(|| format!("{} not committed", count(changed, "file is", "files are"))))
+}
+
+/// Removes the copy, but only if everything in it is on GitHub as `refresh` just found it. Otherwise says why it stays.
+/// The copy's branch stays, marked as pushed, until `remove_branch` is asked.
+pub fn clean_up(folder: &Path, pulls: &HashSet<String>) -> Result<Option<String>> {
+    if let Some(why) = uncommitted(folder)? {
+        return Ok(Some(why));
     }
+    let repo = home(folder)?;
+    let head = git(folder, &["rev-parse", "HEAD"])?;
+    if !on_github(&repo, &head, pulls) {
+        let ahead = git(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"]).ok().and_then(|n| n.parse().ok()).unwrap_or(1).max(1);
+        return Ok(Some(format!("{} not pushed to GitHub", count(ahead, "commit was", "commits were"))));
+    }
+    let branch = git(folder, &["branch", "--show-current"]).unwrap_or_default();
     // Without --force, git itself refuses if something is left after all.
-    git(repo, &["worktree", "remove", folder.to_str().unwrap_or_default()])?;
-    let _ = git(repo, &["branch", "--quiet", "-D", local_branch]);
-    Ok(true)
+    git(&repo, &["worktree", "remove", folder.to_str().ok_or("The folder name is not plain text")?])?;
+    let _ = git(&repo, &["worktree", "prune"]);
+    if !branch.is_empty() {
+        // GitHub may delete its branch after a merge. This remembers that the commit was there.
+        let _ = git(&repo, &["config", &format!("branch.{branch}.{PUSHED}"), &head]);
+    }
+    Ok(None)
+}
+
+const PUSHED: &str = "captainpushed";
+const LOCAL: &str = "captain-local/";
+
+/// The local branches of runs whose copy is gone, as `captain-local/<issue>-<run>`.
+pub fn branches_without_copy(repo: &Path) -> Vec<String> {
+    let _ = git(repo, &["worktree", "prune"]);
+    let listed = git(repo, &["for-each-ref", "--format=%(refname:short) %(worktreepath)", &format!("refs/heads/{LOCAL}")]).unwrap_or_default();
+    listed.lines().filter_map(|line| line.trim().split_once(' ').map_or(Some(line.trim()), |_| None)).filter(|b| !b.is_empty()).map(str::to_string).collect()
+}
+
+/// Removes the local branch of a run, but only if its last commit reached GitHub. Says whether it was removed.
+pub fn remove_branch(repo: &Path, branch: &str, pulls: &HashSet<String>) -> bool {
+    if !branch.starts_with(LOCAL) {
+        return false;
+    }
+    let Ok(tip) = git(repo, &["rev-parse", &format!("refs/heads/{branch}")]) else { return false };
+    let marked = git(repo, &["config", "--get", &format!("branch.{branch}.{PUSHED}")]).is_ok_and(|pushed| pushed == tip);
+    // git refuses a branch that a copy still uses, and forgets the mark with the branch.
+    (marked || on_github(repo, &tip, pulls)) && git(repo, &["branch", "--quiet", "-D", branch]).is_ok()
+}
+
+/// The issue a copy or a local branch was made for, from its name: `GAL-12-abc123` is `GAL-12`.
+pub fn issue_of(name: &str) -> Option<&str> {
+    let (issue, run) = name.strip_prefix(LOCAL).unwrap_or(name).rsplit_once('-')?;
+    let (key, number) = issue.split_once('-')?;
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_uppercase()) && number.parse::<u32>().is_ok() && !run.is_empty()).then_some(issue)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn github_names() {
         for remote in ["git@github.com:acme/web.git", "https://github.com/acme/web", "ssh://git@github.com/acme/web.git/", "https://x@github.com/acme/web.git"] {
-            assert_eq!(super::github_name(remote).as_deref(), Some("acme/web"), "{remote}");
+            assert_eq!(github_name(remote).as_deref(), Some("acme/web"), "{remote}");
         }
-        assert_eq!(super::github_name("https://gitlab.com/acme/web"), None);
-        assert_eq!(super::github_name("/srv/web.git"), None);
+        assert_eq!(github_name("https://gitlab.com/acme/web"), None);
+        assert_eq!(github_name("/srv/web.git"), None);
+    }
+
+    #[test]
+    fn names_give_the_issue() {
+        assert_eq!(issue_of("GAL-12-abc123"), Some("GAL-12"));
+        assert_eq!(issue_of("captain-local/CAP-2-d42f38"), Some("CAP-2"));
+        for other in ["review-abc123def456", "GAL-12", "notes", "gal-1-abc123"] {
+            assert_eq!(issue_of(other), None, "{other}");
+        }
+    }
+
+    fn run(folder: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(folder).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// What an agent does in its copy: change a file, commit, and push if asked.
+    fn work(copy: &Path, issue: &str, push: bool) {
+        std::fs::write(copy.join("work.txt"), crate::uuid()).unwrap();
+        run(copy, &["add", "-A"]);
+        run(copy, &["commit", "--quiet", "-m", "work"]);
+        if push {
+            run(copy, &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{}", remote_branch(issue))]);
+        }
+    }
+
+    #[test]
+    fn a_copy_goes_only_when_github_has_its_work() {
+        let root = std::env::temp_dir().join(format!("captain-git-{}", crate::uuid()));
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+        let seed = root.join("seed");
+        run(&root, &["clone", "--quiet", origin.to_str().unwrap(), "seed"]);
+        std::fs::write(seed.join("a.txt"), "a").unwrap();
+        run(&seed, &["add", "."]);
+        run(&seed, &["commit", "--quiet", "-m", "first"]);
+        run(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+        // As the daemon fetches a repo: without files, and without git's usual note of where branches come from.
+        let repo = root.join("repos/web.git");
+        run(&root, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        let copy = |name: &str| {
+            let folder = root.join("work folder").join(name);
+            assert!(!prepare(&repo, &folder, &format!("captain-local/{name}"), issue_of(name).unwrap(), "main").unwrap());
+            folder
+        };
+        let branches = || run(&repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads/captain-local/"]);
+
+        // Pushed as an agent pushes. Only asking GitHub shows that it arrived.
+        let pushed = copy("GAL-1-aaaaaa");
+        work(&pushed, "GAL-1", true);
+        assert_eq!(run(&repo, &["for-each-ref", "refs/remotes/origin/captain/"]), "");
+        let pulls = refresh(&repo, Some("main")).unwrap();
+        assert_eq!(clean_up(&pushed, &pulls).unwrap(), None);
+        assert!(!pushed.exists());
+        // The branch waits until the issue is done, and then goes too.
+        assert_eq!(branches_without_copy(&repo), ["captain-local/GAL-1-aaaaaa"]);
+
+        let unpushed = copy("GAL-2-bbbbbb");
+        work(&unpushed, "GAL-2", true);
+        work(&unpushed, "GAL-2", false);
+        work(&unpushed, "GAL-2", false);
+        let pulls = refresh(&repo, Some("main")).unwrap();
+        assert_eq!(clean_up(&unpushed, &pulls).unwrap().as_deref(), Some("2 commits were not pushed to GitHub"));
+        std::fs::write(unpushed.join("new.txt"), "x").unwrap();
+        assert_eq!(clean_up(&unpushed, &pulls).unwrap().as_deref(), Some("1 file is not committed"));
+        assert!(unpushed.join("new.txt").is_file());
+        // A branch that a copy uses, or whose commit GitHub lacks, is never removed.
+        assert_eq!(branches_without_copy(&repo), ["captain-local/GAL-1-aaaaaa"]);
+        assert!(!remove_branch(&repo, "captain-local/GAL-2-bbbbbb", &pulls));
+        assert!(!remove_branch(&repo, "main", &pulls));
+
+        // The pull request is merged as one new commit and GitHub deletes its branch. Its default branch moves on.
+        std::fs::write(seed.join("a.txt"), "merged").unwrap();
+        run(&seed, &["commit", "--quiet", "-am", "GAL-1 (#1)"]);
+        run(&seed, &["push", "--quiet", "origin", "HEAD:main", ":captain/GAL-1"]);
+        let pulls = refresh(&repo, Some("main")).unwrap();
+        assert_eq!(run(&repo, &["rev-parse", "main"]), run(&origin, &["rev-parse", "main"]));
+        assert_eq!(run(&repo, &["for-each-ref", "refs/remotes/origin/captain/GAL-1"]), "");
+        assert!(remove_branch(&repo, "captain-local/GAL-1-aaaaaa", &pulls));
+        assert_eq!(branches(), "captain-local/GAL-2-bbbbbb");
+        assert!(!run(&repo, &["config", "--list"]).contains("GAL-1"));
+
+        // A copy that was kept by mistake, after its branch was deleted on GitHub: the pull request still has its commit.
+        let old = copy("GAL-3-cccccc");
+        work(&old, "GAL-3", true);
+        run(&origin, &["update-ref", "refs/pull/7/head", "refs/heads/captain/GAL-3"]);
+        run(&origin, &["update-ref", "-d", "refs/heads/captain/GAL-3"]);
+        let pulls = refresh(&repo, Some("main")).unwrap();
+        assert_eq!(clean_up(&old, &pulls).unwrap(), None);
+        assert!(remove_branch(&repo, "captain-local/GAL-3-cccccc", &pulls));
+
+        // Once the rest is committed and pushed, the kept copy goes as well.
+        work(&unpushed, "GAL-2", true);
+        let pulls = refresh(&repo, Some("main")).unwrap();
+        assert_eq!(clean_up(&unpushed, &pulls).unwrap(), None);
+        assert!(remove_branch(&repo, "captain-local/GAL-2-bbbbbb", &pulls));
+        assert_eq!(branches(), "");
+        assert_eq!(run(&repo, &["worktree", "list"]).lines().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -19,6 +19,7 @@ const NOTICES = [
   ["approval", "Something waits for your go", "An approval, or your go to start or review"],
   ["limit", "Subscription limit reached", "Work pauses until it resets"],
   ["problem", "Captain has a problem", "Such as Claude Code not being signed in"],
+  ["removed", "A working copy was removed", "Its work is finished and on GitHub"],
 ];
 
 const FACES = ["#9fc4ff", "#8fe0c2", "#ffb39e", "#e0c2ff", "#ffd98a"];
@@ -193,7 +194,7 @@ function home() {
     if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
       queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
   }
-  if (s.kept.length) scroll.append(sec(el("div", { class: "label" }, "Work that is not on GitHub"), sub("Kept for you to check and delete:", "wrap"), s.kept.map((path) => sub(path, "wrap"))));
+  if (s.kept.length) scroll.append(sec(el("div", { class: "label" }, "Work that is not on GitHub"), sub("Kept for you to check and delete:", "wrap"), s.kept.map((copy) => sub(copy.folder + ": " + copy.why, "wrap"))));
   scroll.append(sec(workspace()));
   out.push(scroll, foot());
   return out;

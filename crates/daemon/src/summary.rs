@@ -39,6 +39,8 @@ pub enum Kind {
     Problem,
     /// Something waits for the person's go: an approval, a start or a handover.
     Approval,
+    /// A copy of finished work was removed from this computer.
+    Removed,
 }
 
 fn many(n: usize, one: &str, more: &str) -> String {
@@ -95,6 +97,11 @@ pub fn words(notice: &Notice, now: i64) -> (Kind, String, String) {
             };
             (kind, words, title.clone())
         }
+        Notice::Removed { issues } => {
+            let title = if let [issue] = issues.as_slice() { format!("Removed the working copy of {issue}") } else { format!("Removed {} working copies", issues.len()) };
+            let body = if issues.len() == 1 { "Everything in it is on GitHub.".into() } else { format!("{}. Everything in them is on GitHub.", issues.join(", ")) };
+            (Kind::Removed, title, body)
+        }
         Notice::Waiting { count } => (Kind::Approval, format!("{} for you", many(*count, "thing waits", "things wait")), "Open Needs me on the Captain website to see them.".into()),
     }
 }
@@ -140,6 +147,8 @@ mod tests {
         assert_eq!(say("answered").0, Kind::Question);
         assert_eq!(words(&Notice::Waiting { count: 1 }, 0).1, "1 thing waits for you");
         assert_eq!(words(&Notice::Waiting { count: 3 }, 0).1, "3 things wait for you");
+        assert_eq!(words(&Notice::Removed { issues: vec!["CAP-2".into()] }, 0), (Kind::Removed, "Removed the working copy of CAP-2".into(), "Everything in it is on GitHub.".into()));
+        assert_eq!(words(&Notice::Removed { issues: vec!["CAP-2".into(), "CAP-7".into()] }, 0).2, "CAP-2, CAP-7. Everything in them is on GitHub.");
     }
 
     #[test]
