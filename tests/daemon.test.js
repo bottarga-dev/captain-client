@@ -68,7 +68,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
     throw new Error(`Not reached: ${what}\n${heard}`);
   };
   const status = async (n) => (await call("get_issue", { issue: n })).status;
-  const copies = () => (existsSync(join(home, "work/acme-web")) ? readdirSync(join(home, "work/acme-web")) : []);
+  // Copies are made in the working folder. A folder that is not there would pass for "all removed", so one must have been made first.
+  const copies = () => readdirSync(join(folder, "work/acme-web"));
   const pushed = (n) => git("-C", origin, "show", `captain/DR-${n}:work.txt`);
   const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
 
@@ -117,8 +118,12 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const reviewed = await add("Easy");
   await until("the work is handed in", async () => (await status(reviewed)) === "in_review");
   const head = git("-C", origin, "rev-parse", `captain/DR-${reviewed}`);
+  // The review must not start between the two messages from GitHub: an approval of a change whose checks are not known
+  // yet is not merged by the machine. A paused project gets no review.
+  await call("update_project", { id: project, paused: true });
   await github("pull_request", { action: "opened", pull_request: { number: 21, html_url: "https://github.com/acme/web/pull/21", title: `DR-${reviewed} Easy`, body: "", state: "open", draft: false, merged: false, head: { ref: `captain/DR-${reviewed}`, sha: head }, user: { id: 424242, login: "bot" } } });
   await github("check_suite", { check_suite: { head_sha: head, status: "completed", conclusion: "success", app: { id: 5 } } });
+  await call("update_project", { id: project, paused: false });
   await until("the reviewer approves and its machine merges", async () => (await status(reviewed)) === "done");
   assert.equal(readFileSync(merged, "utf8").trim(), `pr merge 21 --repo acme/web --squash --match-head-commit ${head}`);
   const review = (await call("get_issue", { issue: reviewed })).review;
