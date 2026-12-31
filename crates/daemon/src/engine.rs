@@ -975,7 +975,7 @@ impl Engine {
         }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let run = self.runs.remove(at);
-        if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch).unwrap_or(false) {
+        if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch, &run.issue).unwrap_or(false) {
             self.kept.push(run.folder.display().to_string());
         }
         self.save();
