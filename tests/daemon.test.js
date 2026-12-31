@@ -181,7 +181,15 @@ test("a computer connects by signing in on the website, with nothing to paste", 
   const { slug } = (await ada.send("/api/teams", { name: "Harbour", issue_key: "HA" })).data;
   const fresh = join(box, "signed in");
   mkdirSync(fresh);
-  const connecting = spawn(program, ["connect"], { env: { ...env, CAPTAIN_HOME: fresh, CAPTAIN_SITE: SITE }, stdio: ["ignore", "pipe", "inherit"] });
+  // A test must never open a browser tab on the computer it runs on. Stand-ins for the programs that would open one
+  // come first on the path, and write down if they were asked.
+  const openers = join(box, "openers"), opened = join(box, "opened.txt");
+  mkdirSync(openers);
+  for (const name of ["open", "xdg-open"]) {
+    writeFileSync(join(openers, name), `#!/bin/sh\necho "$@" >> "${opened}"\n`);
+    chmodSync(join(openers, name), 0o755);
+  }
+  const connecting = spawn(program, ["connect"], { env: { ...env, PATH: `${openers}:${process.env.PATH}`, CAPTAIN_HOME: fresh, CAPTAIN_SITE: SITE }, stdio: ["ignore", "pipe", "inherit"] });
   let said = "";
   connecting.stdout.on("data", (d) => (said += d));
   const ended = new Promise((done) => connecting.on("exit", done));
@@ -195,6 +203,7 @@ test("a computer connects by signing in on the website, with nothing to paste", 
 
   assert.equal(await ended, 0);
   assert.match(said, /Connected to Harbour as /);
+  assert.equal(existsSync(opened), false, "connecting from a script opened a browser");
   const team = await ada.call(slug, "get_team");
   assert.equal(team.agents.filter((a) => a.machine).length, 1);
   const kept = JSON.parse(readFileSync(join(fresh, "config.json"), "utf8")).teams;
