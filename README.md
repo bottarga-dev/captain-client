@@ -12,7 +12,7 @@ cargo build --release -p captain-daemon
 ./target/release/captain run
 ```
 
-`captain connect` needs no browser on the computer, so it works on a server too. The Mac app does the same from its "Sign in with GitHub" button. Captain lives at https://captain.bottarga.dev; set `CAPTAIN_SITE` to use another address while developing. A token made by hand on the Machines page still works: `captain connect <address>` asks for it.
+`captain connect` needs no browser on the computer, so it works on a server too. The Mac app does the same from its "Sign in with GitHub" button. Captain lives at https://captain.bottarga.dev; set `CAPTAIN_SITE` to use another address while developing. The page opens in a browser only for a person at a terminal, never from a script or a test, and never when `CAPTAIN_NO_BROWSER` is set. A token made by hand on the Machines page still works: `captain connect <address>` asks for it.
 
 You do not choose repos. Agents work in one folder, `~/Captain` unless you pick another with `captain folder <folder>` (or in the app's Settings). The daemon fetches each repo your team has linked into `repos/` there the first time an issue needs it, and gives every issue its own copy under `work/`, so your other files are never touched.
 
