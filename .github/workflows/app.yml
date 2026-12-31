@@ -1,10 +1,9 @@
 name: Mac app
-# Builds the menu bar app. Mac runners cost ten times a Linux one on a private repo, so this runs
-# only when the app itself changes or when someone starts it by hand.
+# Builds the Mac app. Started by hand only: GitHub's Mac machines are scarce, a run that never got one
+# counted as a failed check, and that held pull requests back. Pull requests are checked by the Tests
+# workflow, whose "app" job compiles the app for a Mac on Linux.
 on:
   workflow_dispatch:
-  pull_request:
-    paths: ["crates/app/**", ".github/workflows/app.yml"]
 permissions:
   contents: read
 concurrency:
