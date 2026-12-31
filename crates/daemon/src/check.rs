@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The file in a repo that says how to test it: `{ "tests": { "command": "cargo test", "attempts": 3, "minutes": 15 } }`.
@@ -76,13 +77,16 @@ pub enum Verdict {
     Failed { tries: u32, output: String },
     /// That was the last allowed try.
     GaveUp { tries: u32, output: String },
+    /// The run was stopped while its tests ran. That says nothing about the work, so it is not counted.
+    Stopped,
 }
 
 /// Runs the tests once and counts a failure. The count lives in the tally file and ends when the tests pass.
 pub fn judge(tests: Option<&Tests>, folder: &Path, tally: &Path, log: &Path) -> Verdict {
     let Some(tests) = tests else { return Verdict::Skipped };
     let failed_before: u32 = crate::store::read::<Value>(tally).ok().and_then(|t| t["failed"].as_u64()).unwrap_or(0) as u32;
-    let (passed, output) = run(&tests.command, folder, Duration::from_secs(tests.minutes * 60), log);
+    let parent = parent();
+    let Some((passed, output)) = run(&tests.command, folder, Duration::from_secs(tests.minutes * 60), log, &|| abandoned(parent)) else { return Verdict::Stopped };
     if passed {
         let _ = std::fs::remove_file(tally);
         return Verdict::Passed { failed_before };
@@ -94,11 +98,43 @@ pub fn judge(tests: Option<&Tests>, folder: &Path, tally: &Path, log: &Path) -> 
     if tries >= tests.attempts { Verdict::GaveUp { tries, output } } else { Verdict::Failed { tries, output } }
 }
 
+/// Set when this program is asked to end, which is how the daemon stops a run.
+static ASKED_TO_END: AtomicBool = AtomicBool::new(false);
+
+/// Notes a request to end instead of dying of it, so that the tests are stopped first.
+fn listen() {
+    #[cfg(unix)]
+    {
+        extern "C" fn asked(_: libc::c_int) {
+            ASKED_TO_END.store(true, Ordering::Relaxed);
+        }
+        let asked: extern "C" fn(libc::c_int) = asked;
+        for sign in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: the handler only sets a flag, which is allowed inside a signal handler.
+            unsafe { libc::signal(sign, asked as libc::sighandler_t) };
+        }
+    }
+}
+
+/// The run this check belongs to is being stopped, or Claude Code, which started the check, is gone.
+fn abandoned(since: u32) -> bool {
+    ASKED_TO_END.load(Ordering::Relaxed) || parent() != since
+}
+
+/// The program that started this one. It changes when that program ends first.
+fn parent() -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    0
+}
+
 /// Runs the command in the folder, as the person's own shell would. Gives back whether it passed, and what it printed.
-fn run(command: &str, folder: &Path, limit: Duration, log: &Path) -> (bool, String) {
+/// Gives back nothing when `abandoned` says the run was stopped meanwhile; the tests are stopped with it.
+fn run(command: &str, folder: &Path, limit: Duration, log: &Path, abandoned: &dyn Fn() -> bool) -> Option<(bool, String)> {
     let output = || String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
     let both = File::create(log).and_then(|out| Ok((out.try_clone()?, out)));
-    let Ok((out, err)) = both else { return (false, format!("The output of the tests cannot be kept in {}", log.display())) };
+    let Ok((out, err)) = both else { return Some((false, format!("The output of the tests cannot be kept in {}", log.display()))) };
     // A login shell, because the app is started from the Dock and has none of the folders a terminal searches.
     let mut shell = match std::env::var("SHELL") {
         Ok(shell) if cfg!(unix) && !shell.is_empty() => Command::new(shell),
@@ -106,26 +142,31 @@ fn run(command: &str, folder: &Path, limit: Duration, log: &Path) -> (bool, Stri
     };
     shell.args(if !cfg!(unix) { ["/C"].as_slice() } else if std::env::var("SHELL").is_ok_and(|s| !s.is_empty()) { ["-l", "-c"].as_slice() } else { ["-c"].as_slice() });
     shell.arg(command).current_dir(folder).stdin(Stdio::null()).stdout(out).stderr(err);
-    // Its own group, so that tests which run too long are stopped with everything they started.
+    // Its own group, so that tests which run too long are stopped with everything they started. Stopping the run
+    // does not reach that group, which is why this program watches for it.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut shell, 0);
     let mut child = match shell.spawn() {
         Ok(child) => child,
-        Err(e) => return (false, format!("The tests did not start: {e}")),
+        Err(e) => return Some((false, format!("The tests did not start: {e}"))),
     };
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
+            Ok(None) if abandoned() => {
+                stop(&mut child);
+                return None;
+            }
             Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             _ => break None,
         }
     };
     stop(&mut child);
-    match status {
+    Some(match status {
         Some(status) => (status.success(), output()),
         None => (false, format!("{}\nThe tests did not finish within {}.", output().trim_end(), minutes(limit))),
-    }
+    })
 }
 
 fn minutes(limit: Duration) -> String {
@@ -172,6 +213,7 @@ pub fn as_hook() -> Option<i32> {
     }
     // Claude Code writes what the agent called. Nothing of it is needed, but it must be taken.
     std::thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
+    listen();
     Some(Home::open().and_then(|home| hook(&home, session)).unwrap_or_else(|why| {
         // Stopping the hand-in is the safe side: untested work must not reach review unseen.
         eprintln!("Captain could not run the tests before your hand-in: {why}. Do not call finish_issue again. Call ask_human, say this, and end your turn.");
@@ -200,6 +242,8 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
             let _ = say("action", format!("The tests passed before the hand-in{after}: `{command}`"));
             0
         }
+        // Nobody is left to read an answer. The hand-in stays refused.
+        Verdict::Stopped => 2,
         Verdict::Failed { tries, output } => {
             let _ = say("error", format!("The tests failed before the hand-in, try {tries} of {cap}. The agent goes on to fix it."));
             eprintln!(
@@ -296,9 +340,23 @@ mod tests {
     fn tests_that_run_too_long_count_as_failed() {
         let copy = Copy::new("slow");
         let started = Instant::now();
-        let (passed, output) = run("echo started; sleep 30", &copy.0.join("repo"), Duration::from_millis(1500), &copy.0.join("tests.log"));
+        let (passed, output) = run("echo started; sleep 30", &copy.0.join("repo"), Duration::from_millis(1500), &copy.0.join("tests.log"), &|| false).unwrap();
         assert!(!passed && started.elapsed() < Duration::from_secs(20));
         assert!(output.contains("started") && output.contains("did not finish"), "{output}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stopping_the_run_stops_its_tests_and_counts_nothing() {
+        let copy = Copy::new("stopped");
+        // The tests write their own number down and would then run for a long time.
+        let started = Instant::now();
+        let ran = run("echo $$ > pid; sleep 300", &copy.0.join("repo"), Duration::from_secs(60), &copy.0.join("tests.log"), &|| copy.0.join("repo/pid").exists());
+        assert!(ran.is_none() && started.elapsed() < Duration::from_secs(20));
+        let pid: i32 = std::fs::read_to_string(copy.0.join("repo/pid")).unwrap().trim().parse().unwrap();
+        // SAFETY: a plain system call that only asks whether the process is still there.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the tests are still running");
+        assert!(!copy.counted());
     }
 
     #[test]
