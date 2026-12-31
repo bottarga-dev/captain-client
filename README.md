@@ -46,7 +46,7 @@ The same computer publishes releases. When a milestone is finished, a short run 
 
 Opening Captain, or a click on its Dock icon, shows the window. Closing the window puts it away and the agents go on; the menu bar icon and the Dock bring it back, and Quit is in the menu bar icon's menu. Started at login, Captain keeps its window closed.
 
-It only builds on a Mac. The "Mac app" workflow builds it and keeps `Captain.app` as a download on the run's page. It runs only when someone starts it by hand, from the Actions page; pull requests are checked by a compile for a Mac instead. To build it yourself:
+It only builds on a Mac. The "Mac app" workflow builds it and keeps `Captain.app` as a download on the run's page. It runs on our own Mac mini runners, and only when someone starts it by hand, from the Actions page; pull requests are checked by a compile for a Mac instead. To build it yourself:
 
 ```
 cd crates/app && npx @tauri-apps/cli@2 build
