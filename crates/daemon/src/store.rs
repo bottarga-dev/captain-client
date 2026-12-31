@@ -79,6 +79,18 @@ pub struct Run {
     pub note_seen: i64,
     pub nudged: bool,
     pub since: i64,
+    /// Turns of the conversation that ended by themselves.
+    #[serde(default)]
+    pub turns: u32,
+    /// An agent is in the middle of a turn. Still set at the start means Captain died without stopping it.
+    #[serde(default)]
+    pub running: bool,
+    /// The last turn was cut short, by a stop or by a crash, so the agent must be told when it goes on.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// How often in a row Captain died in the middle of a turn of this run.
+    #[serde(default)]
+    pub crashes: u32,
 }
 
 #[derive(Debug, Clone)]

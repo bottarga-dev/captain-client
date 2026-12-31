@@ -126,9 +126,23 @@ fn a_python_program_cannot_force_push_or_push_to_the_default_branch() {
     assert_eq!(on_github("main"), main);
     git::remove_review_copy(&repo, &review);
 
+    // A copy that was deleted and made again for a run that goes on has the hook again, with or without the name of the
+    // default branch, which Captain does not know for a repo that is no longer linked.
+    for default_branch in [None, Some("main")] {
+        std::fs::remove_dir_all(&copy).unwrap();
+        git::restore(&repo, &copy, "captain-local/GAL-1-abcdef", "GAL-1", default_branch, Some(&tools.hooks)).unwrap();
+        let before = on_github("captain/GAL-1");
+        let out = python_pushes(&copy, &["--force", "origin", &format!("{first}:refs/heads/captain/GAL-1")]);
+        assert!(!out.status.success() && said(&out).contains("force push"), "{default_branch:?}: {}", said(&out));
+        assert_eq!(on_github("captain/GAL-1"), before);
+    }
+    let out = python_pushes(&copy, &["origin", "HEAD:main"]);
+    assert!(!out.status.success() && said(&out).contains("default branch"), "{}", said(&out));
+    assert_eq!(on_github("main"), main);
+
     // A finished copy is still removed, with its settings.
     run(&repo, &["fetch", "--quiet", "origin", "+refs/heads/captain/GAL-1:refs/remotes/origin/captain/GAL-1"]);
-    assert!(git::clean_up(&repo, &copy, "captain-local/GAL-1-abcdef").unwrap());
+    assert!(git::clean_up(&repo, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
     assert!(!copy.exists());
     assert_eq!(run(&repo, &["rev-parse", "--is-bare-repository"]), "true");
     let _ = std::fs::remove_dir_all(root);

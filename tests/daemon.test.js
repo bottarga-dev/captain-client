@@ -29,6 +29,7 @@ const start = () => {
   for (const s of [daemon.stdout, daemon.stderr]) s.on("data", (d) => (heard += d));
 };
 const stop = () => new Promise((done) => { daemon.on("exit", done); daemon.kill("SIGTERM"); });
+const kill = () => new Promise((done) => { daemon.on("exit", done); daemon.kill("SIGKILL"); });
 after(() => { daemon?.kill("SIGKILL"); rmSync(box, { recursive: true, force: true, maxRetries: 5 }); });
 
 test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
@@ -70,7 +71,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
     throw new Error(`Not reached: ${what}\n${heard}`);
   };
   const status = async (n) => (await call("get_issue", { issue: n })).status;
-  const copies = () => (existsSync(join(home, "work/acme-web")) ? readdirSync(join(home, "work/acme-web")) : []);
+  // Copies are made in the working folder. A folder that is not there would pass for "all removed", so one must have been made first.
+  const copies = () => readdirSync(join(folder, "work/acme-web"));
   const pushed = (n) => git("-C", origin, "show", `captain/DR-${n}:work.txt`);
   const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
 
@@ -130,8 +132,12 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const reviewed = await add("Easy");
   await until("the work is handed in", async () => (await status(reviewed)) === "in_review");
   const head = git("-C", origin, "rev-parse", `captain/DR-${reviewed}`);
+  // The review must not start between the two messages from GitHub: an approval of a change whose checks are not known
+  // yet is not merged by the machine. A paused project gets no review.
+  await call("update_project", { id: project, paused: true });
   await github("pull_request", { action: "opened", pull_request: { number: 21, html_url: "https://github.com/acme/web/pull/21", title: `DR-${reviewed} Easy`, body: "", state: "open", draft: false, merged: false, head: { ref: `captain/DR-${reviewed}`, sha: head }, user: { id: 424242, login: "bot" } } });
   await github("check_suite", { check_suite: { head_sha: head, status: "completed", conclusion: "success", app: { id: 5 } } });
+  await call("update_project", { id: project, paused: false });
   await until("the reviewer approves and its machine merges", async () => (await status(reviewed)) === "done");
   assert.equal(readFileSync(merged, "utf8").trim(), `pr merge 21 --repo acme/web --squash --match-head-commit ${head}`);
   const review = (await call("get_issue", { issue: reviewed })).review;
@@ -177,6 +183,56 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await until("it goes on after a restart", async () => (await status(again)) === "in_review");
   assert.equal(pushed(again), "continued");
 
+  // Killing the daemon leaves its agent running with nobody listening. The next start stops that agent,
+  // and continues the same issue in the same conversation, without Captain ever seeing the issue let go.
+  const runOf = (n) => JSON.parse(readFileSync(join(home, "runs.json"), "utf8")).find((r) => r.issue === `DR-${n}`);
+  const agentOf = (n) => {
+    const run = runOf(n), note = run && join(home, "runs", run.session, "pid");
+    return note && existsSync(note) && existsSync(join(home, `conversation-${run.conversation}`)) ? Number(readFileSync(note, "utf8").split(" ")[0]) : 0;
+  };
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const said = (n) => readFileSync(join(home, `conversation-${runOf(n).conversation}`), "utf8");
+  const claims = async (n) => (await call("get_issue", { issue: n })).activity.filter((a) => a.body === "todo to in_progress").length;
+  const killed = await add("Slow");
+  await until("the agent of the third slow issue works", () => agentOf(killed) > 0);
+  const [before, orphan] = [runOf(killed), agentOf(killed)];
+  await kill();
+  assert.ok(alive(orphan));
+  assert.equal(await status(killed), "in_progress");
+  start();
+  await until("it goes on after being killed", async () => (await status(killed)) === "in_review");
+  assert.equal(alive(orphan), false);
+  assert.equal(pushed(killed), "continued");
+  const talk = readFileSync(join(home, `conversation-${before.conversation}`), "utf8");
+  assert.match(talk, /Title: Slow[^]*You were interrupted\. Check the state of your files/);
+  assert.equal(readdirSync(home).filter((f) => f.startsWith("conversation-") && readFileSync(join(home, f), "utf8").includes(`<issue id="DR-${killed}">`)).length, 1);
+  assert.deepEqual([await claims(killed), (await call("get_issue", { issue: killed })).attempts], [1, 0]);
+
+  // The copy of the repo is deleted while the daemon is down. It is made again in the same place and the conversation goes on there.
+  const gone = await add("Slow");
+  await until("the agent of the fourth slow issue works", () => agentOf(gone) > 0);
+  const copy = runOf(gone).folder, sameTalk = join(home, `conversation-${runOf(gone).conversation}`);
+  await kill();
+  rmSync(copy, { recursive: true, force: true });
+  start();
+  await until("it goes on in a new copy", async () => (await status(gone)) === "in_review");
+  assert.equal(pushed(gone), "continued");
+  assert.match(readFileSync(sameTalk, "utf8"), /Your copy of the repo was removed from the computer while you were away\. It was made again from your last commit/);
+  assert.equal(await claims(gone), 1);
+
+  // A conversation that Claude Code no longer has cannot go on, so the issue is given back with the reason, and is not counted as failed.
+  const lost = await add("Ask");
+  await until("the second question arrives", async () => (await call("needs_me")).questions.length === 1);
+  rmSync(join(home, `conversation-${runOf(lost).conversation}`));
+  await call("update_agent", { id: agent.id, enabled: false });
+  await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "red" });
+  await until("the issue is given back", async () => (await status(lost)) === "todo");
+  const back = await call("get_issue", { issue: lost });
+  assert.match(JSON.stringify(back), /Claude Code no longer has the agent's conversation on this computer/);
+  assert.equal(back.attempts, 0);
+  await call("save_issue", { issue: lost, status: "backlog" });
+  await call("update_agent", { id: agent.id, enabled: true });
+
   // A plan limit gives the issue back without blaming it, and the machine waits.
   const limit = await add("Limit");
   await until("the machine pauses", async () => (await machine()).paused_until > Date.now());
@@ -187,7 +243,7 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await call("revoke_agent", { id: agent.id });
   await until("the machine notices", () => heard.includes("no longer connected to the team"));
   await stop();
-}, { timeout: 180_000 });
+}, { timeout: 300_000 });
 
 test("a computer connects by signing in on the website, with nothing to paste", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
   execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
