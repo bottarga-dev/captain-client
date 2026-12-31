@@ -68,7 +68,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
     throw new Error(`Not reached: ${what}\n${heard}`);
   };
   const status = async (n) => (await call("get_issue", { issue: n })).status;
-  const copies = () => (existsSync(join(home, "work/acme-web")) ? readdirSync(join(home, "work/acme-web")) : []);
+  // Copies are made in the working folder. A folder that is not there would pass for "all removed", so one must have been made first.
+  const copies = () => readdirSync(join(folder, "work/acme-web"));
   const pushed = (n) => git("-C", origin, "show", `captain/DR-${n}:work.txt`);
   const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
 

@@ -94,11 +94,15 @@ pub fn remove_review_copy(repo: &Path, folder: &Path) {
 }
 
 /// Removes the copy, but only if everything in it is also on GitHub. Says whether it was removed.
-pub fn clean_up(repo: &Path, folder: &Path, local_branch: &str) -> Result<bool> {
+pub fn clean_up(repo: &Path, folder: &Path, local_branch: &str, issue: &str) -> Result<bool> {
     if !folder.exists() {
         let _ = git(repo, &["worktree", "prune"]);
         return Ok(true);
     }
+    // A repo that Captain fetched itself does not note what a push sent, so GitHub is asked what it has of the issue.
+    // If it cannot be reached or the branch is gone, what the repo knows already decides.
+    let branch = remote_branch(issue);
+    let _ = git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
     let changed = !git(folder, &["status", "--porcelain"])?.is_empty();
     let pushed = !git(folder, &["branch", "--remotes", "--contains", "HEAD"])?.is_empty();
     if changed || !pushed {
