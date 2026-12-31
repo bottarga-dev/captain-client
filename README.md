@@ -20,6 +20,18 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### Restarts and updates
+
+Stopping `captain run`, quitting the Mac app, updating either, or a crash loses no work. The daemon writes each run to `~/.captain/runs.json` as it changes: the issue, its copy of the repo, the Claude Code conversation, and whether a turn was under way. A clean stop also tells Captain that the computer is stopping. Captain keeps an issue with its computer for twenty minutes after it last heard from it, so a restart within that time keeps every issue.
+
+At the next start, before it takes new work, the daemon:
+
+- stops any agent that a killed daemon left running, so that two never work on one issue,
+- continues each run in the same conversation with Claude Code's own `--resume`, and tells the agent it was interrupted,
+- makes a copy of the repo again, in the same place, if it was deleted meanwhile. Commits are kept; what was not committed is gone, and the agent is told.
+
+If a run cannot go on, the issue is given back with a note that says why: Claude Code no longer has the conversation, the copy cannot be made again, or the computer stopped three times in a row in the middle of the same issue.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.
