@@ -141,6 +141,42 @@ fn the_daemon_starts_its_runs_inside_the_fence() {
     assert!(!other.exists());
     start(None);
     assert!(!other.exists());
+    // A program that is not there is this computer's trouble, not a run that failed.
+    let gone = root.join("no-such-agent");
+    let job = Job { program: gone.to_str().unwrap(), use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: "c", resume: false, prompt: "do it", limit: std::time::Duration::from_secs(30), fence: Some(&[]) };
+    let why = claude::run(&job, &Stopper::default(), |_| {}).unwrap_err();
+    assert!(why.to_string().contains("did not start"), "{why}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Another agent program, which gets a terminal of its own, is fenced in the same way.
+#[test]
+fn a_program_in_a_terminal_is_inside_the_fence() {
+    use captain_daemon::claude::{Ended, Job, Stopper};
+    use captain_daemon::{screen, store::Agent};
+    if !can_fence() {
+        return;
+    }
+    let root = outside("fence-screen");
+    let (copy, other) = (root.join("work/CAP-1"), root.join("other.txt"));
+    std::fs::create_dir_all(&copy).unwrap();
+    // It needs its terminal as well: it reads from it, writes to it by name, and a program it starts does the deleting.
+    let script = "printf 'ready> '; read task; echo working > /dev/tty; python3 -c 'import os, sys; os.remove(sys.argv[1])' \"$0\" 2> said.txt; sleep 2; printf '\\033[2J\\033[Hready> '; read more";
+    let agent = Agent { name: "Stand-in".into(), program: "sh".into(), args: vec!["-c".into(), script.into(), other.to_str().unwrap().into()], ready: vec!["ready>".into()], busy: vec!["working".into()], quiet: 1, ..Agent::default() };
+    let start = |agent: &Agent, fence: Option<&[PathBuf]>| {
+        std::fs::write(&other, "kept").unwrap();
+        let job = Job { program: "", use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: "c", resume: false, prompt: "do it", limit: std::time::Duration::from_secs(60), fence };
+        screen::run(&job, agent, &Stopper::default(), |_| {})
+    };
+    assert_eq!(start(&agent, Some(&[])).unwrap(), Ended::Finished(String::new()));
+    assert!(other.is_file(), "the fence kept the file");
+    let said = std::fs::read_to_string(copy.join("said.txt")).unwrap();
+    assert!(said.contains("PermissionError"), "{said}");
+    // The daemon itself is not fenced in by having started one, and without the fence the same program deletes.
+    assert_eq!(start(&agent, None).unwrap(), Ended::Finished(String::new()));
+    assert!(!other.exists());
+    let gone = Agent { program: "no-such-agent".into(), ..agent };
+    assert!(start(&gone, Some(&[])).unwrap_err().to_string().contains("Stand-in did not start"));
     let _ = std::fs::remove_dir_all(root);
 }
 

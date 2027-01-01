@@ -7,6 +7,7 @@
 //! rules before Claude Code starts in it. Both are inherited by every process the run starts, and
 //! neither can be taken off again from inside.
 
+use portable_pty::{Child, CommandBuilder, SlavePty};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -88,9 +89,18 @@ pub fn command(program: &str, writable: &[PathBuf]) -> std::result::Result<Comma
     }
 }
 
+/// Starts a program fenced in, in a terminal of its own. This side of the terminal is closed here afterwards.
+pub fn spawn_in_terminal(terminal: Box<dyn SlavePty + Send>, command: CommandBuilder, writable: &[PathBuf]) -> std::result::Result<Box<dyn Child + Send + Sync>, String> {
+    match missing() {
+        Some(why) => Err(why),
+        None => os::spawn_in_terminal(terminal, command, writable),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod os {
     use super::*;
+    use std::ffi::OsStr;
 
     const PROGRAM: &str = "/usr/bin/sandbox-exec";
 
@@ -99,9 +109,28 @@ mod os {
     }
 
     pub fn command(program: &str, writable: &[PathBuf]) -> std::result::Result<Command, String> {
+        there(program, std::env::var_os("PATH").as_deref())?;
         let mut command = Command::new(PROGRAM);
         command.args(["-p", &profile(writable)?, program]);
         Ok(command)
+    }
+
+    pub fn spawn_in_terminal(terminal: Box<dyn SlavePty + Send>, mut command: CommandBuilder, writable: &[PathBuf]) -> std::result::Result<Box<dyn Child + Send + Sync>, String> {
+        let program = command.get_argv().first().ok_or("no program is named")?.to_string_lossy().into_owned();
+        there(&program, command.get_env("PATH"))?;
+        command.get_argv_mut().splice(0..0, [PROGRAM.into(), "-p".into(), profile(writable)?.into()]);
+        terminal.spawn_command(command).map_err(|e| e.to_string())
+    }
+
+    /// `sandbox-exec` starts well also when the program does not exist, and that would look like a run that failed.
+    fn there(program: &str, path: Option<&OsStr>) -> std::result::Result<(), String> {
+        let found = match Path::new(program) {
+            p if p.is_absolute() => p.is_file(),
+            // Counted from the folder the run starts in, which is not known here.
+            _ if program.contains('/') => true,
+            p => path.is_some_and(|path| std::env::split_paths(path).any(|folder| folder.join(p).is_file())),
+        };
+        if found { Ok(()) } else { Err(format!("{program} is not on this computer")) }
     }
 
     /// The rules, in the system's own language. A later rule wins over an earlier one.
@@ -169,7 +198,8 @@ mod os {
         }
     }
 
-    pub fn command(program: &str, writable: &[PathBuf]) -> std::result::Result<Command, String> {
+    /// Prepares the rules. They hold for nothing until a process puts them on itself with `enter`.
+    fn rules(writable: &[PathBuf]) -> std::result::Result<OwnedFd, String> {
         let wrong = |what: &str| format!("Landlock refused {what}: {}", std::io::Error::last_os_error());
         let everything = WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR | MAKE_REG | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM | REFER | if version() >= 3 { TRUNCATE } else { 0 };
         // SAFETY: the kernel reads eight bytes from a value that is eight bytes long.
@@ -189,19 +219,37 @@ mod os {
                 return Err(wrong(&format!("a rule for {}", path.display())));
             }
         }
-        let mut command = Command::new(program);
-        // SAFETY: between the fork and the start of the program, only these two system calls are made.
-        // Nothing is allocated and no lock is taken.
-        unsafe {
-            command.pre_exec(move || {
-                // Landlock asks for this first: the process can no longer gain rights, such as with sudo.
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::syscall(RESTRICT_SELF, rules.as_raw_fd(), 0u32) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        Ok(rules)
+    }
+
+    /// Puts the rules on the calling thread for good, and on every process it starts from then on.
+    fn enter(rules: &OwnedFd) -> std::io::Result<()> {
+        // Landlock asks for the first call: the thread can no longer gain rights, such as with sudo.
+        // SAFETY: two plain system calls. Nothing is allocated and no lock is taken, so this may also run after a fork.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::syscall(RESTRICT_SELF, rules.as_raw_fd(), 0u32) != 0 } {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(())
+    }
+
+    pub fn command(program: &str, writable: &[PathBuf]) -> std::result::Result<Command, String> {
+        let rules = rules(writable)?;
+        let mut command = Command::new(program);
+        // SAFETY: between the fork and the start of the program, only the system calls in `enter` are made.
+        unsafe { command.pre_exec(move || enter(&rules)) };
         Ok(command)
+    }
+
+    /// The terminal's library lets nothing run between fork and exec. So a thread made for this one start puts the
+    /// rules on itself, which the program inherits, and ends. The daemon's other threads are not fenced in.
+    pub fn spawn_in_terminal(terminal: Box<dyn SlavePty + Send>, command: CommandBuilder, writable: &[PathBuf]) -> std::result::Result<Box<dyn Child + Send + Sync>, String> {
+        let rules = rules(writable)?;
+        std::thread::spawn(move || {
+            enter(&rules).map_err(|e| format!("Landlock refused to start: {e}"))?;
+            terminal.spawn_command(command).map_err(|e| e.to_string())
+        })
+        .join()
+        .map_err(|_| "the thread that starts it broke off".to_string())?
     }
 }
 
@@ -214,6 +262,10 @@ mod os {
     }
 
     pub fn command(_: &str, _: &[PathBuf]) -> std::result::Result<Command, String> {
+        Err(missing().unwrap_or_default())
+    }
+
+    pub fn spawn_in_terminal(_: Box<dyn SlavePty + Send>, _: CommandBuilder, _: &[PathBuf]) -> std::result::Result<Box<dyn Child + Send + Sync>, String> {
         Err(missing().unwrap_or_default())
     }
 }
