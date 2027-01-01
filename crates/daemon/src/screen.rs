@@ -74,9 +74,14 @@ fn look(agent: &Agent, screen: &str, prompt: &str, still: Duration) -> Seen {
     if ready && find(&agent.busy).is_none() && still >= quiet { Seen::Waiting } else { Seen::Working }
 }
 
-/// Puts the prompt, the address of Captain's tools and the file that names them into one argument.
-fn fill(text: &str, prompt: &str, url: &str, mcp_config: &str) -> String {
-    text.replace("{url}", url).replace("{mcp_config}", mcp_config).replace("{prompt}", prompt)
+/// Puts the prompt, the address of Captain's tools, the file that names them and the run's folders into one
+/// argument. The prompt goes in last, so that such words in an issue stay as they are.
+fn fill(text: &str, prompt: &str, url: &str, mcp_config: &str, folders: &[(&str, String)]) -> String {
+    let mut text = text.replace("{url}", url).replace("{mcp_config}", mcp_config);
+    for (name, folder) in folders {
+        text = text.replace(name, folder);
+    }
+    text.replace("{prompt}", prompt)
 }
 
 /// What a terminal answers when a program asks where the cursor is or what kind of terminal it is. Programs
@@ -102,7 +107,15 @@ pub fn run(job: &Job, agent: &Agent, stopper: &Stopper, mut progress: impl FnMut
     let template = if job.resume && !agent.resume.is_empty() { &agent.resume } else { &agent.args };
     // A program that takes its prompt as an argument has it from the start. Any other gets it typed in.
     let typed = !template.iter().chain(agent.env.values()).any(|a| a.contains("{prompt}"));
-    let fill = |text: &String| fill(text, job.prompt, &url, &connection.to_string_lossy());
+    // A copy is a git worktree: git writes its commits outside it, in the folder of the repo it was made from,
+    // and keeps the copy's own state in one more folder there. A program that fences itself in cannot commit
+    // until it is told these, so they can be named in its arguments.
+    let git = |what: &str| {
+        let asked = std::process::Command::new("git").arg("-C").arg(job.folder).args(["rev-parse", "--path-format=absolute", what]).output();
+        asked.ok().filter(|o| o.status.success()).map_or_else(|| job.folder.to_string_lossy().into_owned(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let folders = [("{folder}", job.folder.to_string_lossy().into_owned()), ("{git_copy}", git("--absolute-git-dir")), ("{git}", git("--git-common-dir"))];
+    let fill = |text: &String| fill(text, job.prompt, &url, &connection.to_string_lossy(), &folders);
 
     let pair = native_pty_system().openpty(PtySize { rows: ROWS, cols: COLUMNS, pixel_width: 0, pixel_height: 0 }).map_err(|e| format!("No terminal for {name}: {e}"))?;
     let mut command = CommandBuilder::new(&agent.program);
@@ -113,6 +126,10 @@ pub fn run(job: &Job, agent: &Agent, stopper: &Stopper, mut progress: impl FnMut
     command.env("CAPTAIN_MCP_URL", &url);
     for (key, value) in &agent.env {
         command.env(key, fill(value));
+    }
+    // After the program's own settings, so that a `PATH` set there does not put the real gh in front.
+    if let Some(first) = job.first_on_path {
+        command.env("PATH", crate::hooks::path(first, agent.env.get("PATH").map(|own| fill(own).into())));
     }
     // Set when Captain itself was started from inside Claude Code.
     command.env_remove("CLAUDECODE");
@@ -278,7 +295,9 @@ mod tests {
 
     #[test]
     fn a_program_gets_its_task_and_its_questions_answered() {
-        assert_eq!(fill("--url={url} {mcp_config} {prompt}", "do it", "https://c/mcp", "/r/m.json"), "--url=https://c/mcp /r/m.json do it");
+        let folders = [("{folder}", "/w".to_string()), ("{git_copy}", "/g/worktrees/w".to_string()), ("{git}", "/g".to_string())];
+        assert_eq!(fill("--url={url} {mcp_config} {prompt}", "do it", "https://c/mcp", "/r/m.json", &folders), "--url=https://c/mcp /r/m.json do it");
+        assert_eq!(fill("{folder} {git_copy} {git}/refs {prompt}", "keep {folder}", "", "", &folders), "/w /g/worktrees/w /g/refs keep {folder}");
         assert_eq!(answers(b"\x1b[?25l\x1b[6n", (4, 9)), b"\x1b[5;10R");
         assert_eq!(answers(b"\x1b[c", (0, 0)), b"\x1b[?1;2c");
         assert!(answers(b"plain words", (0, 0)).is_empty());
@@ -296,7 +315,7 @@ mod tests {
 
     #[cfg(unix)]
     fn turn(agent: &Agent, root: &std::path::Path, prompt: &str, resume: bool) -> (Ended, Vec<String>) {
-        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", default_branch: "main", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60) };
+        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", default_branch: "main", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), first_on_path: Some(&root.join("guard")), settings: None };
         let mut said = Vec::new();
         let ended = run(&job, agent, &Stopper::default(), |words| said.push(words)).unwrap();
         (ended, said)
@@ -326,6 +345,16 @@ mod tests {
         (agent.args, agent.resume) = (vec!["new".into(), "{prompt}".into()], vec!["resume".into(), "--last".into(), "{prompt}".into()]);
         assert_eq!(turn(&agent, &root, "carry on", true).0, Ended::Finished(String::new()));
         assert_eq!(std::fs::read_to_string(root.join("got.txt")).unwrap(), "resume --last carry on");
+
+        // The stand-in for gh comes first on its PATH, also when the program is given a PATH of its own.
+        let body = "printf '%s' \"$PATH\" > got.txt\nprintf 'ready> '\nread task\nprintf '\\nworking\\n'\nsleep 2\nprintf '\\033[2J\\033[Hready> '\nread more\n";
+        let mut agent = stand_in(&root, body);
+        let guard = root.join("guard");
+        assert_eq!(turn(&agent, &root, "anything", false).0, Ended::Finished(String::new()));
+        assert!(std::fs::read_to_string(root.join("got.txt")).unwrap().starts_with(&format!("{}:", guard.display())));
+        agent.env.insert("PATH".into(), "/usr/bin:/bin".into());
+        assert_eq!(turn(&agent, &root, "anything", false).0, Ended::Finished(String::new()));
+        assert_eq!(std::fs::read_to_string(root.join("got.txt")).unwrap(), format!("{}:/usr/bin:/bin", guard.display()));
 
         // Its own words about a limit end the turn as a limit, and a program that dies says its last words.
         let agent = stand_in(&root, "printf 'ready> '\nread task\nprintf '\\nError: limit reached, try later\\n'\nsleep 30\n");

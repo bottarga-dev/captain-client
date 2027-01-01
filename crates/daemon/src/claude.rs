@@ -31,6 +31,10 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// A folder that goes first on the run's `PATH`: it holds the `gh` that refuses merges.
+    pub first_on_path: Option<&'a Path>,
+    /// More hooks for Claude Code, in the form of its settings, such as the check before a hand-in.
+    pub settings: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +150,7 @@ fn doing(tool: &str, input: &Value) -> String {
         "Grep" | "Glob" => "Searching the code".into(),
         "Bash" => input["description"].as_str().map_or("Running a command".into(), |d| d.chars().take(80).collect()),
         "WebSearch" | "WebFetch" => "Reading the web".into(),
+        "mcp__captain__finish_issue" => "Handing in the work".into(),
         t if t.starts_with("mcp__captain__") => "Reporting to Captain".into(),
         t => format!("Using {}", t.chars().take(40).collect::<String>()),
     }
@@ -162,6 +167,16 @@ pub fn find() -> String {
     }
 }
 
+/// The never-allow list and the run's other hooks as one text. Claude Code uses only the last `--settings` it is given, so two would lose one.
+fn with_hooks(rules: &str, more: Option<&Value>) -> Result<String> {
+    let mut settings: Value = serde_json::from_str(rules).map_err(|e| e.to_string())?;
+    if let Some(more) = more {
+        let extra = more["hooks"]["PreToolUse"].as_array().ok_or("The run's settings hold no hooks")?;
+        settings["hooks"]["PreToolUse"].as_array_mut().ok_or("The never-allow list holds no hooks")?.extend(extra.iter().cloned());
+    }
+    Ok(settings.to_string())
+}
+
 /// Runs one turn of the conversation and waits for it to end.
 pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Result<Ended> {
     let connection = job.run_folder.join("captain-mcp.json");
@@ -172,12 +187,13 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
     // The never-allow list. Only a run that works on an issue has somebody to ask.
     let guard = std::env::current_exe().map_err(|e| format!("Captain cannot find its own program: {e}"))?;
     let rules = crate::guard::settings(&guard, job.folder, job.default_branch, job.tools.is_empty().then_some(connection.as_path()));
+    let settings = with_hooks(&rules, job.settings)?;
     let mut command = Command::new(job.program);
     command
         .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--permission-prompts", "none"])
         .args(["--strict-mcp-config", "--allowedTools", "mcp__captain", "--mcp-config"])
         .arg(&connection)
-        .args(["--settings", &rules])
+        .args(["--settings", &settings])
         .args([if job.resume { "--resume" } else { "--session-id" }, job.conversation])
         .current_dir(job.folder)
         // Set when Captain itself was started from inside Claude Code.
@@ -185,6 +201,9 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(first) = job.first_on_path {
+        command.env("PATH", crate::hooks::path(first, None));
+    }
     if !job.use_api_key {
         // With a key in the environment, runs would be billed to it instead of the subscription.
         command.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
@@ -371,6 +390,17 @@ fn seconds(elapsed: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_check_before_a_hand_in_stands_next_to_the_never_allow_list() {
+        let rules = crate::guard::settings(Path::new("/c/captain"), Path::new("/w"), "main", None);
+        let both: Value = serde_json::from_str(&with_hooks(&rules, Some(&crate::check::settings("s1", None).unwrap())).unwrap()).unwrap();
+        let hooks = both["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!((hooks.len(), &both["disableAllHooks"]), (2, &json!(false)));
+        assert!(hooks[0]["matcher"].is_null() && hooks[0]["hooks"][0]["command"].as_str().unwrap().contains(" guard "));
+        assert_eq!(hooks[1]["matcher"], "mcp__captain__finish_issue");
+        assert_eq!(with_hooks(&rules, None).unwrap(), rules);
+    }
 
     #[test]
     fn only_our_own_agent_is_stopped_after_a_crash() {

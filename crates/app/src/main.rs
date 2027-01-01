@@ -135,6 +135,10 @@ fn main() {
     if args.first().is_some_and(|a| a == "guard") {
         std::process::exit(captain_daemon::guard::main(&args[1..]));
     }
+    // Claude Code starts this program to check an agent's hand-in. That is no reason to open the app.
+    if let Some(code) = captain_daemon::check::as_hook() {
+        std::process::exit(code);
+    }
     let home = Home::open().expect("Captain needs a folder of its own in your home folder");
     let choices: Choices = store::read(&home.file("app.json")).unwrap_or_default();
     let captain = Captain {

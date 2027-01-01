@@ -2,7 +2,7 @@
 // Stands in for Claude Code. It takes the same arguments, prints the same kind of lines and uses the
 // real Captain tools. What it does depends on the title of the issue.
 import { execSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const args = process.argv.slice(2), after = (name) => args[args.indexOf(name) + 1];
@@ -52,26 +52,40 @@ if (prompt.startsWith("You plan the release")) {
 }
 const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
 
-// Claude Code asks the hooks it was started with before it runs a command. So does this, with the hooks the daemon gave it.
-// It says whether the command was let through, and runs it only if asked to.
-const hooks = JSON.parse(after("--settings")).hooks.PreToolUse.flatMap((entry) => entry.hooks);
-if (!hooks.length) throw new Error("Every run must be started with the never-allow list");
-const bash = (command, run = true) => {
-  for (const hook of hooks) {
-    const call = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: process.cwd() };
-    const out = spawnSync("sh", ["-c", hook.command], { input: JSON.stringify(call), encoding: "utf8" });
-    const said = out.status === 0 && out.stdout.trim() ? JSON.parse(out.stdout) : {};
+// Claude Code asks the hooks it was started with before a tool call goes through. So does this, with the hooks the
+// daemon gave it. Like Claude Code it takes one --settings. A hook that exits with 2 stops the call and its words go to
+// the agent. A hook can also end the turn. Gives back why the call was stopped, or nothing.
+if (args.filter((a) => a === "--settings").length !== 1) throw new Error("Claude Code uses only the last --settings, so there must be exactly one");
+const hooks = JSON.parse(after("--settings")).hooks.PreToolUse;
+if (!hooks.some((h) => !h.matcher)) throw new Error("Every run must be started with the never-allow list");
+const stopped = (name, input = {}) => {
+  for (const hook of hooks.filter((h) => !h.matcher || h.matcher === name).flatMap((h) => h.hooks)) {
+    const call = { hook_event_name: "PreToolUse", tool_name: name, tool_input: input, cwd: process.cwd() };
+    const ran = spawnSync(hook.command, { shell: true, input: JSON.stringify(call), encoding: "utf8", timeout: hook.timeout * 1000 });
+    if (ran.status === 2) return ran.stderr;
+    const said = ran.status === 0 && ran.stdout.trim() ? JSON.parse(ran.stdout) : {};
     if (said.continue === false) end("Stopped by a hook");
-    if (out.status !== 0 || said.hookSpecificOutput?.permissionDecision === "deny") return false;
+    if (said.hookSpecificOutput?.permissionDecision === "deny") return said.hookSpecificOutput.permissionDecisionReason;
   }
+};
+// Says whether a command was let through, and runs it only if asked to.
+const bash = (command, run = true) => {
+  if (stopped("Bash", { command }) !== undefined) return false;
   if (run) execSync(command);
   return true;
 };
 
-const finish = async (summary) => {
+// Hands the work in. If a hook stops that, gives back what the hook said.
+const commit = (summary) => {
   writeFileSync("work.txt", summary);
+  execSync("git add -A && git -c user.name=t -c user.email=t@t commit -qm work");
+};
+const finish = async (summary) => {
+  commit(summary);
   // An ordinary push to the issue's own branch is not on the list.
-  if (!bash(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`)) throw new Error("An ordinary push was stopped");
+  if (!bash(`git push -q origin HEAD:refs/heads/${branch}`)) throw new Error("An ordinary push was stopped");
+  const why = stopped("mcp__captain__finish_issue");
+  if (why) return why;
   await tool("finish_issue", { summary });
   end("Done");
 };
@@ -97,6 +111,29 @@ if (forbidden[title]) {
   if (bash(forbidden[title], false)) writeFileSync(join(process.env.CAPTAIN_HOME, "escaped.txt"), title);
   end("Went on");
 }
+// Its first work fails the repo's tests. It reads why, and fixes it.
+if (title === "Fixable") {
+  const why = await finish("broken at first");
+  if (!why.includes("try 1 of 3") || !why.includes("found a broken line")) throw new Error(`The agent was not told why: ${why}`);
+  await finish("fixed");
+}
+// It hands in work that it did not push, is told so, and pushes it.
+if (title === "Unpushed") {
+  commit("only here");
+  const why = stopped("mcp__captain__finish_issue");
+  if (!why?.includes("no branch captain/")) throw new Error(`Work that is not on GitHub went through: ${why}`);
+  await finish("pushed after all");
+}
+// The repo's test settings are damaged. It tells a person, and hands in after the answer.
+if (title === "Damaged") {
+  const why = await finish(resumed ? "mended" : "untested");
+  if (resumed || !why.includes("could not run the tests")) throw new Error(`The hand-in was not stopped as expected: ${why}`);
+  await tool("ask_human", { question: "The test settings are damaged. Can you mend them?" });
+  end("Waiting");
+}
+// It never gets the tests to pass, however often it changes the work. It also deletes the test settings on its branch.
+if (title === "Hopeless") rmSync(".captain.json", { force: true });
+if (title === "Hopeless") for (let i = 1; i < 10; i++) await finish(`broken ${i} ${Date.now()}`);
 if (title === "Forgetful") resumed ? await finish("reminded") : end("I think I am done");
 if (title === "Slow") resumed ? await finish("continued") : await new Promise((r) => setTimeout(r, 60_000));
 if (title === "Limit") {
