@@ -29,6 +29,8 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// More settings for Claude Code, such as the check before a hand-in.
+    pub settings: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +146,7 @@ fn doing(tool: &str, input: &Value) -> String {
         "Grep" | "Glob" => "Searching the code".into(),
         "Bash" => input["description"].as_str().map_or("Running a command".into(), |d| d.chars().take(80).collect()),
         "WebSearch" | "WebFetch" => "Reading the web".into(),
+        "mcp__captain__finish_issue" => "Handing in the work".into(),
         t if t.starts_with("mcp__captain__") => "Reporting to Captain".into(),
         t => format!("Using {}", t.chars().take(40).collect::<String>()),
     }
@@ -168,6 +171,11 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
     let mut command = Command::new(job.program);
+    if let Some(settings) = job.settings {
+        let file = job.run_folder.join("claude-settings.json");
+        crate::store::write(&file, settings)?;
+        command.arg("--settings").arg(file);
+    }
     command
         .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--permission-prompts", "none"])
         .args(["--strict-mcp-config", "--allowedTools", "mcp__captain", "--mcp-config"])

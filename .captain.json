@@ -1,0 +1,1 @@
+{ "tests": { "command": "cargo test --workspace", "minutes": 20 } }

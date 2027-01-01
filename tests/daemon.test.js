@@ -36,6 +36,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   git("init", "-q", "--bare", "-b", "main", origin);
   git("clone", "-q", origin, clone);
   writeFileSync(join(clone, "readme.md"), "hello");
+  // The repo says how it is tested. These tests fail when the work has the word broken in it.
+  writeFileSync(join(clone, ".captain.json"), JSON.stringify({ tests: { command: "if grep -q broken work.txt; then echo found a broken line; exit 1; fi" } }));
   git("-C", clone, "add", "-A");
   git("-C", clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
   git("-C", clone, "push", "-q", "origin", "HEAD:main");
@@ -91,6 +93,44 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   assert.equal(pushed(ask), "chose blue");
   await until("the copies are removed", () => copies().length === 0);
   assert.equal(readFileSync(join(clone, "readme.md"), "utf8"), "my own unsaved change");
+
+  // The repo's tests run before a hand-in. A failure goes back to the same agent, which fixes it and hands in.
+  const activity = async (n) => (await call("get_issue", { issue: n })).activity.map((a) => a.body);
+  assert.ok((await activity(easy)).some((b) => b.startsWith("The tests passed before the hand-in:")));
+  const [fixable, hopeless] = [await add("Fixable"), await add("Hopeless")];
+  await until("a failure is fixed and handed in", async () => (await status(fixable)) === "in_review");
+  assert.equal(pushed(fixable), "fixed");
+  assert.ok((await activity(fixable)).includes("The tests failed before the hand-in, try 1 of 3. The agent goes on to fix it."));
+  assert.ok((await activity(fixable)).some((b) => b.startsWith("The tests passed before the hand-in, after 1 failed try:")));
+  // Work that never passes is not handed in: after three tries the issue stops for a person, with the output.
+  await until("agents give up on work that keeps failing", async () => (await call("get_issue", { issue: hopeless })).attempts >= 3);
+  const gaveUp = await call("get_issue", { issue: hopeless });
+  assert.deepEqual([gaveUp.status, gaveUp.ready], ["todo", false]);
+  assert.match(gaveUp.last_handoff.note, /^The tests still failed after \d tries, so the agent was stopped[^]*found a broken line$/);
+  assert.equal(pushed(hopeless).startsWith("broken"), true);
+  assert.match(heard, new RegExp(`DR-${hopeless}[^\n]*The tests still failed after 3 tries`));
+  // Only work that a reviewer would get is tested, and a refusal for that is no failed try.
+  const unpushed = await add("Unpushed");
+  await until("work that was not pushed is pushed first", async () => (await status(unpushed)) === "in_review");
+  assert.equal(pushed(unpushed), "pushed after all");
+  assert.ok((await activity(unpushed)).some((b) => b.startsWith("The tests passed before the hand-in:")));
+  // Damaged test settings are not the same as none: nothing is handed in until a person has mended them.
+  const settings = (text) => {
+    writeFileSync(join(clone, ".captain.json"), text);
+    git("-C", clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "settings", ".captain.json");
+    git("-C", clone, "push", "-q", "origin", "HEAD:main");
+  };
+  const good = readFileSync(join(clone, ".captain.json"), "utf8");
+  settings("{ damaged");
+  const damaged = await add("Damaged");
+  await until("the agent asks about the damaged settings", async () => (await call("needs_me")).questions.length === 1);
+  assert.equal(await status(damaged), "in_progress");
+  assert.ok((await activity(damaged)).some((b) => b.startsWith("The repo's tests cannot run, so this work cannot be handed in until it is fixed")));
+  settings(good);
+  await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "Mended" });
+  await until("the work is tested and handed in", async () => (await status(damaged)) === "in_review");
+  assert.ok((await activity(damaged)).some((b) => b.startsWith("The tests passed before the hand-in:")));
+  await until("the copies are removed again", () => copies().length === 0);
 
   // A captain orders a column, on a machine whose owner allowed it. This one puts the newest first.
   const project = (await call("get_team")).projects[0].id;
@@ -237,6 +277,7 @@ test("an agent program that only draws a screen works on an issue", { skip: !ser
   git("init", "-q", "--bare", "-b", "main", bare);
   git("clone", "-q", bare, seed);
   writeFileSync(join(seed, "readme.md"), "hello");
+  writeFileSync(join(seed, ".captain.json"), JSON.stringify({ tests: { command: "true" } }));
   git("-C", seed, "add", "-A");
   git("-C", seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
   git("-C", seed, "push", "-q", "origin", "HEAD:main");
@@ -270,6 +311,8 @@ test("an agent program that only draws a screen works on an issue", { skip: !ser
     const machine = (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
     assert.equal(machine.paused_until ?? 0, 0);
     assert.equal(machine.tool, "Stand-in");
+    // The check before a hand-in needs Claude Code. The issue says that it did not run.
+    assert.ok((await call("get_issue", { issue })).activity.some((a) => a.body.startsWith("Captain does not run the repo's tests before this hand-in: Stand-in works on the issue")));
   } finally {
     await new Promise((done) => { running.on("exit", done); running.kill("SIGTERM"); });
   }
