@@ -10,7 +10,12 @@ const prompt = readFileSync(0, "utf8"), resumed = args.includes("--resume");
 const conversation = after(resumed ? "--resume" : "--session-id");
 const { url, headers } = JSON.parse(readFileSync(after("--mcp-config"), "utf8")).mcpServers.captain;
 const memory = join(process.env.CAPTAIN_HOME, `conversation-${conversation}`);
-if (resumed !== existsSync(memory)) throw new Error("No conversation found");
+if (resumed !== existsSync(memory)) {
+  // As Claude Code 2.1.358 reports it, with the same words for a person on the error output.
+  console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, session_id: conversation, errors: [`No conversation found with session ID: ${conversation}`], ...(resumed && { startup_failure_reason: "resume_target_not_found" }) }));
+  console.error(`No conversation found with session ID: ${conversation}`);
+  process.exit(1);
+}
 appendFileSync(memory, prompt + "\n");
 if (process.env.ANTHROPIC_API_KEY) throw new Error("The API key must not reach the agent");
 

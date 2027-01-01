@@ -12,7 +12,7 @@ cargo build --release -p captain-daemon
 ./target/release/captain run
 ```
 
-`captain connect` needs no browser on the computer, so it works on a server too. The Mac app does the same from its "Sign in with GitHub" button. Captain lives at https://captain.bottarga.dev; set `CAPTAIN_SITE` to use another address while developing. A token made by hand on the Machines page still works: `captain connect <address>` asks for it.
+`captain connect` needs no browser on the computer, so it works on a server too. The Mac app does the same from its "Sign in with GitHub" button. Captain lives at https://captain.bottarga.dev; set `CAPTAIN_SITE` to use another address while developing. The page opens in a browser only for a person at a terminal, never from a script or a test, and never when `CAPTAIN_NO_BROWSER` is set. A token made by hand on the Machines page still works: `captain connect <address>` asks for it.
 
 You do not choose repos. Agents work in one folder, `~/Captain` unless you pick another with `captain folder <folder>` (or in the app's Settings). The daemon fetches each repo your team has linked into `repos/` there the first time an issue needs it, and gives every issue its own copy under `work/`, so your other files are never touched.
 
@@ -33,11 +33,54 @@ The daemon never reads what Claude Code prints for a person. It starts Claude Co
 | The errors `authentication_failed`, `billing_error`, `oauth_org_not_allowed`, `account_on_hold`, `cloud_credential_error` | Claude Code cannot work on this computer |
 | The errors `server_error`, `overloaded` | Claude has a problem right now |
 | A `result` line without `is_error`, and exit status 0 | The turn is finished |
+| A `result` line with the `startup_failure_reason` `resume_target_not_found` | The conversation is gone, so the issue is given back without counting as a failed try |
 | `session_state_changed` with the state `requires_action` | The run waits for an approval |
 
 A tool call that Captain refused changes nothing. The tests in `crates/daemon/src/claude.rs` read reports recorded from Claude Code 2.1.358, kept in `crates/daemon/src/reports`.
 
-The daemon needs Claude Code 2.1.259 or newer, the first version with `--permission-prompts none`. Reports that came later, such as the time a limit ends on a retry (2.1.348), are used when they are there.
+The daemon needs Claude Code 2.1.259 or newer, the first version with `--permission-prompts none`. Reports that came later, such as the time a limit ends on a retry (2.1.348), are used when they are there. A version that does not report `startup_failure_reason` for a lost conversation has the issue given back as a failed try.
+
+This is about Claude Code. Another agent program that reports nothing is watched as the next part describes.
+
+### Other agent programs
+
+Issues can go to another agent program in place of Claude Code. Such programs print nothing a program can read, so the daemon starts one in a terminal of its own and reads its screen. You describe the program and the words on its screen under `agent` in `~/.captain/config.json`:
+
+```json
+"agent": {
+  "name": "Codex",
+  "program": "codex",
+  "args": ["-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
+  "resume": ["resume", "--last", "-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
+  "ready": ["Ask Codex"],
+  "busy": ["esc to interrupt"],
+  "limit": ["usage limit"],
+  "sign_in": ["Sign in"],
+  "asks": ["Allow command"],
+  "quiet": 5
+}
+```
+
+- `{prompt}` is the task, `{url}` the address of Captain's tools (MCP over HTTP) and `{mcp_config}` a file that names them the way Claude Code reads it. A program whose arguments have no `{prompt}` gets the task pasted into its terminal once it waits for input.
+- The credential for Captain's tools is in the program's environment as `CAPTAIN_TOKEN`, to send as a bearer token. It is never put in an argument, where other programs on the computer could read it.
+- A turn is over when the screen shows one of the `ready` words, none of the `busy` words, and has not changed for `quiet` seconds. `limit`, `sign_in` and `asks` end the turn the way the same trouble does with Claude Code. Words the program only shows back from the issue do not count.
+- `resume` holds the arguments for a later turn of the same issue. Leave it out and every turn starts anew and is told the whole issue again.
+- Whether the agent asked a question or handed the issue in is never read from the screen. Captain's own record of the issue says so once the turn is over.
+- What is on the screen stays on this computer, in the run's `screen.log`. Captain hears only "Starting" and "Working".
+
+The example above is a starting point and has not been run against Codex itself: check the words against what your version shows, and give the program whatever permission settings you want it to work under. Captains, the reviewer and release runs still use Claude Code.
+
+### Restarts and updates
+
+Stopping `captain run`, quitting the Mac app, updating either, or a crash loses no work. The daemon writes each run to `~/.captain/runs.json` as it changes: the issue, its copy of the repo, the Claude Code conversation, and whether a turn was under way. A clean stop also tells Captain that the computer is stopping. Captain keeps an issue with its computer for twenty minutes after it last heard from it, so a restart within that time keeps every issue.
+
+At the next start, before it takes new work, the daemon:
+
+- stops any agent that a killed daemon left running, so that two never work on one issue,
+- continues each run in the same conversation with Claude Code's own `--resume`, and tells the agent it was interrupted,
+- makes a copy of the repo again, in the same place, if it was deleted meanwhile. Commits are kept; what was not committed is gone, and the agent is told.
+
+If a run cannot go on, the issue is given back with a note that says why: Claude Code no longer has the conversation, the copy cannot be made again, or the computer stopped three times in a row in the middle of the same issue.
 
 ### Captains and the reviewer
 
@@ -53,7 +96,7 @@ The same computer publishes releases. When a milestone is finished, a short run 
 
 Opening Captain, or a click on its Dock icon, shows the window. Closing the window puts it away and the agents go on; the menu bar icon and the Dock bring it back, and Quit is in the menu bar icon's menu. Started at login, Captain keeps its window closed.
 
-It only builds on a Mac. The "Mac app" workflow builds it and keeps `Captain.app` as a download on the run's page. To build it yourself:
+It only builds on a Mac. The "Mac app" workflow builds it and keeps `Captain.app` as a download on the run's page. It runs only when someone starts it by hand, from the Actions page; pull requests are checked by a compile for a Mac instead. To build it yourself:
 
 ```
 cd crates/app && npx @tauri-apps/cli@2 build
