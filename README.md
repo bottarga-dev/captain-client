@@ -20,6 +20,33 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### Other agent programs
+
+Issues can go to another agent program in place of Claude Code. Such programs print nothing a program can read, so the daemon starts one in a terminal of its own and reads its screen. You describe the program and the words on its screen under `agent` in `~/.captain/config.json`:
+
+```json
+"agent": {
+  "name": "Codex",
+  "program": "codex",
+  "args": ["-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
+  "resume": ["resume", "--last", "-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
+  "ready": ["Ask Codex"],
+  "busy": ["esc to interrupt"],
+  "limit": ["usage limit"],
+  "sign_in": ["Sign in"],
+  "asks": ["Allow command"],
+  "quiet": 5
+}
+```
+
+- `{prompt}` is the task, `{url}` the address of Captain's tools (MCP over HTTP) and `{mcp_config}` a file that names them the way Claude Code reads it. A program whose arguments have no `{prompt}` gets the task pasted into its terminal once it waits for input.
+- The credential for Captain's tools is in the program's environment as `CAPTAIN_TOKEN`, to send as a bearer token. It is never put in an argument, where other programs on the computer could read it.
+- A turn is over when the screen shows one of the `ready` words, none of the `busy` words, and has not changed for `quiet` seconds. `limit`, `sign_in` and `asks` end the turn the way the same trouble does with Claude Code. Words the program only shows back from the issue do not count.
+- `resume` holds the arguments for a later turn of the same issue. Leave it out and every turn starts anew and is told the whole issue again.
+- What is on the screen stays on this computer, in the run's `screen.log`. Captain hears only "Starting" and "Working".
+
+The example above is a starting point and has not been run against Codex itself: check the words against what your version shows, and give the program whatever permission settings you want it to work under. Captains, the reviewer and release runs still use Claude Code.
+
 ### Restarts and updates
 
 Stopping `captain run`, quitting the Mac app, updating either, or a crash loses no work. The daemon writes each run to `~/.captain/runs.json` as it changes: the issue, its copy of the repo, the Claude Code conversation, and whether a turn was under way. A clean stop also tells Captain that the computer is stopping. Captain keeps an issue with its computer for twenty minutes after it last heard from it, so a restart within that time keeps every issue.

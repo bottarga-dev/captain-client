@@ -378,7 +378,7 @@ impl Engine {
     fn report(&self, team: &Team, stopping: bool) -> Value {
         let id = team.connection.team();
         json!({
-            "tool": "Claude Code", "stopping": stopping,
+            "tool": self.config.agent.as_ref().filter(|a| !a.program.is_empty()).map_or("Claude Code", |a| if a.name.is_empty() { a.program.as_str() } else { a.name.as_str() }), "stopping": stopping,
             // This computer fetches repos itself, so it can work on every repo of the team that GitHub lets it read.
             "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
@@ -840,7 +840,12 @@ impl Engine {
             } else {
                 "You were interrupted. Check the state of your files and carry on with the issue.".into()
             };
-            next + &note.unwrap_or_default()
+            let next = next + &note.unwrap_or_default();
+            // A program that cannot go on with its last conversation starts anew, so it is told the issue again.
+            match &self.config.agent {
+                Some(agent) if agent.resume.is_empty() => format!("{}\n\nYou worked on this before, in this same copy of the repo. Since then:\n\n{next}", self.runs[at].prompt),
+                _ => next,
+            }
         };
         let run = self.runs[at].clone();
         let run_folder = match self.home.run_folder(session) {
@@ -859,6 +864,8 @@ impl Engine {
         self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
+        // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
+        let agent = self.config.agent.clone().filter(|a| !a.program.is_empty());
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -873,9 +880,13 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
-            let how = claude::run(&job, &stopper, |words| {
+            let tell = |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
-            });
+            };
+            let how = match &agent {
+                Some(agent) => crate::screen::run(&job, agent, &stopper, tell),
+                None => claude::run(&job, &stopper, tell),
+            };
             // Not starting at all is about this computer, not about the issue.
             let how = how.unwrap_or_else(Ended::Account);
             let _ = events.send(Event::Ended { session: run.session, how });
