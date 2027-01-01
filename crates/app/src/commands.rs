@@ -36,6 +36,8 @@ pub struct Look {
     teams: Vec<Team>,
     /// The one folder agents work in.
     folder: String,
+    /// The person's own git checkouts that agents could reach from that folder, by name. The window warns about them.
+    checkouts: Vec<String>,
     repos: Vec<Repo>,
     quiet: Vec<Kind>,
     /// The share of the subscription's limit, in percent, at which new work waits.
@@ -45,6 +47,10 @@ pub struct Look {
     signing_in: Option<String>,
     sign_in_page: Option<String>,
     sign_in_error: Option<String>,
+    /// Whether the Mac lets Captain show notifications: allowed, refused, undecided or unknown.
+    notifications: &'static str,
+    /// Why the last notification could not be shown.
+    notification_problem: Option<String>,
     at_login: bool,
     /// Claude Code was found on this computer.
     claude: bool,
@@ -60,6 +66,7 @@ fn found_claude(configured: Option<&str>) -> bool {
 }
 
 fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
+    crate::notify::refresh();
     let config = captain.home.config()?;
     let status = captain.status.lock().unwrap().clone();
     let (mood, words) = summary::mood(&status, now());
@@ -73,6 +80,7 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         status,
         teams: config.teams.iter().map(|t| Team { id: t.team().into(), name: t.name.clone(), site: format!("{}/t/{}", t.url, t.slug), machine: t.machine.clone() }).collect(),
         folder: config.workspace().display().to_string(),
+        checkouts: setup::checkouts(&config.workspace()),
         repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
         quiet: choices.quiet.into_iter().collect(),
         hold_at: config.hold_at(),
@@ -80,6 +88,8 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         signing_in: sign_in.as_ref().map(|s| s.code.clone()),
         sign_in_page: sign_in.map(|s| s.anywhere),
         sign_in_error: captain.sign_in_error.lock().unwrap().clone(),
+        notifications: crate::notify::state(),
+        notification_problem: crate::notify::failure(),
         at_login: app.autolaunch().is_enabled().unwrap_or(false),
         claude: found_claude(config.claude.as_deref()),
         trouble: captain.trouble.lock().unwrap().clone(),
@@ -205,6 +215,21 @@ pub fn hold_at(app: AppHandle, captain: State<Captain>, percent: u32) -> Answer<
     setup::set_hold_at(&captain.home, percent)?;
     captain.tell(Event::Reload);
     see(&app, &captain)
+}
+
+/// Shows one notification now, so the person sees whether the Mac lets them through.
+#[tauri::command(async)]
+pub fn test_notification(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    crate::notify::send("Captain can reach you", "This is how Captain tells you when an agent needs you.");
+    // The Mac answers a moment later whether it was shown.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    see(&app, &captain)
+}
+
+/// Opens the page of System Settings where the person allows Captain's notifications.
+#[tauri::command]
+pub fn notification_settings(app: AppHandle) -> Answer<()> {
+    app.opener().open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension", None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Pausing lets running agents finish their turn and takes nothing new.

@@ -66,6 +66,26 @@ pub fn set_folder(home: &Home, folder: &Path) -> Result<std::path::PathBuf> {
     Ok(folder)
 }
 
+/// The person's own git checkouts that agents could reach from the working folder: the checkout the folder itself
+/// is in, then the checkouts directly inside it, by name. Captain's own `repos` and `work` folders are not looked at.
+/// Agents work anywhere inside the folder, so the window warns about these. Nothing is read but folder names.
+pub fn checkouts(folder: &Path) -> Vec<String> {
+    let name = |path: &Path| path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let mut found: Vec<String> = folder.ancestors().find(|at| at.join(".git").exists()).map(name).into_iter().collect();
+    let mut inside: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| !["repos", "work"].iter().any(|ours| entry.file_name() == *ours))
+        .map(|entry| entry.path())
+        .filter(|path| path.join(".git").exists())
+        .map(|path| name(&path))
+        .collect();
+    inside.sort();
+    found.extend(inside);
+    found
+}
+
 /// Uses a repo the person already has on this computer, in place of fetching it into the working folder. Gives back the repo as it was stored.
 pub fn add_repo(home: &Home, folder: &Path, name: Option<&str>) -> Result<Repo> {
     let (path, found) = git::inspect(folder).map_err(|_| format!("{} is not a git repo", folder.display()))?;
@@ -149,5 +169,33 @@ pub fn finish_sign_in(home: &Home, sign_in: &SignIn) -> Result<Option<(Connectio
         (200, Some(token)) => connect(home, &sign_in.site, token).map(Some),
         (200, None) | (429, _) => Ok(None),
         _ => Err(said(status, &answer)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_names_the_checkouts_agents_could_reach() {
+        let root = std::env::temp_dir().join(format!("captain-checkouts-{}", crate::uuid()));
+        let make = |path: &str| std::fs::create_dir_all(root.join(path)).unwrap();
+        // A folder of its own, with what Captain put there, has nothing to warn about. Neither has one that is not there yet.
+        make("own/repos/acme/web.git");
+        make("own/work/acme-web/GAL-1-abcdef/.git");
+        make("own/notes");
+        assert!(checkouts(&root.join("own")).is_empty());
+        assert!(checkouts(&root.join("own/not there yet")).is_empty());
+        // A folder of the person's projects names them, in order. A worktree's `.git` is a file.
+        make("code/web/.git");
+        make("code/api");
+        std::fs::write(root.join("code/api/.git"), "gitdir: elsewhere").unwrap();
+        make("code/photos");
+        assert_eq!(checkouts(&root.join("code")), ["api", "web"]);
+        // A folder inside a checkout names that checkout first.
+        make("code/web/agents/tool/.git");
+        assert_eq!(checkouts(&root.join("code/web/agents")), ["web", "tool"]);
+        assert_eq!(checkouts(&root.join("code/web")), ["web"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
