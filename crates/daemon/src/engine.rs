@@ -280,7 +280,11 @@ impl Engine {
             self.round();
             self.show();
             let next = self.teams.iter().filter(|t| !t.removed).map(|t| t.due).min();
-            let wait = next.map_or(SYNC_EVERY, |due| due.saturating_duration_since(Instant::now()));
+            let mut wait = next.map_or(SYNC_EVERY, |due| due.saturating_duration_since(Instant::now()));
+            if let Some(hold) = self.hold() {
+                // Work goes on as soon as the limit starts again, not at the next regular report.
+                wait = wait.min(Duration::from_millis((hold.until - now()).max(0) as u64));
+            }
             match inbox.recv_timeout(wait) {
                 Ok(event) => {
                     if !self.take(event) {
