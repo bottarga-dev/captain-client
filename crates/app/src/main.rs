@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod notify;
 mod tray;
 
 use captain_daemon::engine::{self, Event, Handle, Notice, Status, Watcher};
@@ -15,7 +16,6 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_notification::NotificationExt;
 
 /// What the person chose in this app. Kept beside the daemon's own files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -87,13 +87,18 @@ impl Watcher for Watch {
         let captain = self.0.state::<Captain>();
         *captain.status.lock().unwrap() = status.clone();
         let _ = self.0.emit("status", status);
+        // A number on the Dock icon for what waits for the person, which shows even where notifications are off.
+        if let Some(window) = self.0.get_webview_window("main") {
+            let asking = status.needs.max(status.waiting.iter().filter(|r| r.asking).count()) as i64;
+            let _ = window.set_badge_count((asking > 0).then_some(asking));
+        }
         tray::refresh(&self.0);
     }
 
     fn notice(&mut self, notice: Notice) {
         let (kind, title, body) = summary::words(&notice, now());
         if !self.0.state::<Captain>().choices.lock().unwrap().quiet.contains(&kind) {
-            let _ = self.0.notification().builder().title(title).body(body).show();
+            notify::send(&title, &body);
         }
     }
 }
@@ -140,7 +145,6 @@ fn main() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_positioner::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![QUIET])))
@@ -156,6 +160,8 @@ fn main() {
             commands::pause,
             commands::retry,
             commands::notify,
+            commands::test_notification,
+            commands::notification_settings,
             commands::at_login,
             commands::open,
             commands::hide,
@@ -183,6 +189,8 @@ fn main() {
                 }
             });
 
+            // The Mac asks the person once whether Captain may show notifications.
+            notify::start();
             tray::build(app.handle(), toggle)?;
             let handle = app.handle().clone();
             let captain = handle.state::<Captain>();

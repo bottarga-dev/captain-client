@@ -16,6 +16,7 @@ const NOTICES = [
   ["question", "An agent has a question", "It waits until you answer"],
   ["failed", "An agent stopped", "It could not finish an issue"],
   ["handed_over", "Work is ready for review", "An agent handed an issue over"],
+  ["approval", "Something waits for your go", "An approval, or your go to start or review"],
   ["limit", "Subscription limit reached", "Work pauses until it resets"],
   ["problem", "Captain has a problem", "Such as Claude Code not being signed in"],
 ];
@@ -153,8 +154,16 @@ function home() {
       el("span", { class: "grow wrap" }, none ? "Agents cannot start yet: no GitHub repo is linked to " + t.name + ". An admin of the team connects GitHub on its board." : t.name + ": " + t.problem),
       mine && btn(none ? "Open the board" : "Open Captain", () => open(mine, "board"))));
   }
+  if (look.notifications === "refused") out.push(el("div", { class: "band row" },
+    el("span", { class: "grow wrap" }, "This Mac does not show Captain's notifications, so you would miss it when an agent needs you."),
+    btn("Fix", () => go("settings"))));
   if (s.paused) out.push(el("div", { class: "band" }, s.running.length ? "Paused. Agents finish what they are doing, then take nothing new." : "Paused. Nothing new is taken."));
-  if (asking.length) {
+  if ((s.needs || 0) > asking.length && look.teams.length) {
+    // More waits than this computer's own questions: approvals, a go, or a question from another computer.
+    out.push(el("button", { class: "need", on: { click: () => open(look.teams[0], "needs-me") } },
+      el("span", { class: "grow cut" }, s.needs === 1 ? "1 thing needs you" : s.needs + " things need you"),
+      el("span", { class: "go" }, "Open")));
+  } else if (asking.length) {
     out.push(el("button", { class: "need", on: { click: () => open(teamOf(asking[0]), "needs-me") } },
       el("span", { class: "grow cut" }, asking.length === 1 ? asking[0].issue + " has a question for you" : asking.length + " questions need you"),
       el("span", { class: "go" }, "Answer")));
@@ -201,8 +210,17 @@ function changeFolder() {
   const before = look.folder;
   ask("choose_folder").then(() => { if (look.folder !== before) { moved = before; draw(); } });
 }
+// A folder that already holds the person's own checkouts gets a warning, and never a refusal: the choice stays theirs.
+function checkoutsWarning() {
+  const found = look.checkouts || [];
+  if (!found.length) return null;
+  const shown = found.slice(0, 3), more = found.length - shown.length;
+  const names = shown.join(", ") + (more ? " and " + more + " more" : "");
+  return el("div", { class: "band wrap" }, "This folder already holds git checkouts of your own (" + names + "). Agents work anywhere inside the workspace folder, so they could change them. A folder that only Captain uses is safer.");
+}
 function workspace(hint) {
   return [
+    checkoutsWarning(),
     el("div", { class: "row" }, svg(ICONS.folder, "folder"),
       el("div", { class: "grow" }, el("div", { class: "sub" }, "Workspace folder"), el("div", { class: "label cut", title: look.folder }, look.folder)),
       btn("Change…", changeFolder)),
@@ -263,6 +281,21 @@ function toggle(label, hint, on, fn) {
     el("div", { class: "grow" }, el("div", { class: "label" }, label), hint && sub(hint, "wrap")), el("span", { class: "knob" }));
 }
 
+// Whether the Mac lets Captain's notifications through, which only the person can change, in System Settings.
+function allowance() {
+  const state = look.notifications, off = state === "refused";
+  const words = {
+    allowed: "This Mac shows Captain's notifications. If a test shows no banner, the Mac is holding banners back: it does that while a Focus is on, and while the screen is shared or mirrored. The number on the Dock icon still shows.",
+    refused: "This Mac is set not to show Captain's notifications, so you would miss it when an agent needs you. Allow them for Captain in System Settings.",
+    undecided: "This Mac has not asked you yet whether Captain may show notifications. Send a test and choose Allow.",
+  }[state] || "";
+  return [
+    words && el("div", { class: off ? "band row" : "row" }, el("span", { class: "grow wrap" + (off ? "" : " sub") }, words)),
+    look.notification_problem && sub("The last notification could not be shown: " + look.notification_problem, "wrap"),
+    el("div", { class: "row" }, btn("Send a test notification", () => ask("test_notification")), btn("Open System Settings", () => invoke("notification_settings").catch((why) => { error = String(why); draw(); }))),
+  ];
+}
+
 function settings() {
   return [
     sec(el("div", { class: "row" }, el("button", { class: "back", "aria-label": "Back", on: { click: () => go("home") } }, svg(ICONS.back)),
@@ -275,7 +308,8 @@ function settings() {
         look.repos.map((r) => el("div", { class: "row" }, svg(ICONS.folder, "folder"),
           el("div", { class: "grow" }, el("div", { class: "label cut" }, r.name), el("div", { class: "sub cut", title: r.folder }, r.folder)),
           btn("Remove", () => ask("remove_repo", { name: r.name }))))),
-      sec(el("div", { class: "name" }, "Show a notification when"),
+      sec(el("div", { class: "name" }, "Notifications"), allowance(),
+        el("div", { class: "label" }, "Show a notification when"),
         NOTICES.map(([kind, label, hint]) => toggle(label, hint, !look.quiet.includes(kind), () => ask("notify", { kind, on: look.quiet.includes(kind) })))),
       sec(el("div", { class: "name" }, "On this computer"),
         toggle("Open Captain when I log in", "Agents are ready as soon as the computer is", look.at_login, () => ask("at_login", { on: !look.at_login })),

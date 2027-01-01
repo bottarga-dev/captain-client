@@ -8,6 +8,7 @@ pub mod git;
 pub mod merge;
 pub mod release;
 pub mod repos;
+pub mod screen;
 pub mod setup;
 pub mod summary;
 pub mod usage;
