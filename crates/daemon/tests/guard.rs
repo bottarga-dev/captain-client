@@ -93,3 +93,18 @@ fn ordinary_work_passes_and_a_broken_guard_stops_everything() {
     let hook = serde_json::from_str::<Value>(&settings).unwrap()["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
     assert_eq!(Command::new("sh").args(["-c", &hook]).stdin(Stdio::null()).stderr(Stdio::null()).status().unwrap().code(), Some(2));
 }
+
+#[test]
+fn a_command_that_cannot_be_checked_in_time_is_stopped() {
+    let folder = folder("slow");
+    let start = std::time::Instant::now();
+    // Nested loops with far too many rounds to read, and brackets too deep to follow.
+    let loops = format!("{}ls{}", "for x in 1 2 3 4 5 6 7 8 9 10; do ".repeat(12), "; done".repeat(12));
+    for command in [loops, "(".repeat(500_000)] {
+        assert_eq!(guard(&folder, None, &bash(&folder, &command)), (2, String::new()));
+    }
+    // A script that starts itself over and over is read once.
+    std::fs::write(folder.join("again.sh"), format!("#!/bin/sh\n{}", "./again.sh\n".repeat(10))).unwrap();
+    assert_eq!(guard(&folder, None, &bash(&folder, "./again.sh")), (0, String::new()));
+    assert!(start.elapsed().as_secs() < 25, "{:?}", start.elapsed());
+}

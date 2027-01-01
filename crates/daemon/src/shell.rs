@@ -6,15 +6,15 @@
 pub enum Part {
     /// Text as written, quotes removed.
     Text(String),
-    /// `$NAME`, `${NAME}`, or `~` as `HOME`.
-    Var(String),
-    /// `$(...)`, backticks or `<(...)`: a command line of its own, which the shell runs first.
-    Sub(String),
+    /// `$NAME`, `${NAME}`, `$1`, `$@`, or `~` as `HOME`, and whether it is in quotes. Outside them its value is split into words.
+    Var(String, bool),
+    /// `$(...)`, backticks or `<(...)`: a command line of its own, which the shell runs first. Also whether it is in quotes.
+    Sub(String, bool),
     /// `*`, `?` or `[` outside quotes.
     Glob(char),
     /// `{` or `}` outside quotes.
     Brace(char),
-    /// Anything else the shell would fill in, such as `$1` or `${x:-y}`.
+    /// Anything else the shell would fill in, such as `$?` or `${x:-y}`.
     Unknown,
 }
 
@@ -25,7 +25,9 @@ pub type Word = Vec<Part>;
 pub struct Simple {
     pub words: Vec<Word>,
     /// Text given as its input, by `<<` or `<<<`.
-    pub input: Option<String>,
+    pub input: Option<Word>,
+    /// The file its input is read from.
+    pub reads: Option<Word>,
     /// The file its output is written to.
     pub writes: Option<Word>,
     /// Its output is the input of the next one.
@@ -52,15 +54,18 @@ enum Token {
     Input(String),
 }
 
+/// Stands for what cannot be told, in text that is read again. It reads as a variable that is never set.
+pub const UNKNOWN: &str = "${_}";
+
 /// The word as text that a shell would read the same way again: variables stay variables.
 pub fn written(word: &Word) -> String {
     word.iter()
         .map(|part| match part {
             Part::Text(text) => text.clone(),
-            Part::Var(name) => format!("${{{name}}}"),
-            Part::Sub(inner) => format!("$({inner})"),
+            Part::Var(name, _) => format!("${{{name}}}"),
+            Part::Sub(inner, _) => format!("$({inner})"),
             Part::Glob(c) | Part::Brace(c) => c.to_string(),
-            Part::Unknown => "${?}".into(),
+            Part::Unknown => UNKNOWN.into(),
         })
         .collect()
 }
@@ -92,9 +97,9 @@ fn nodes(tokens: &[Token], at: &mut usize, inner: bool) -> Vec<Node> {
             // A bracket that closes nothing, as after a pattern of `case`.
             Token::Close => end(&mut now, &mut out, false),
             Token::To { input: false, target, .. } => now.writes = Some(target.clone()),
-            Token::To { text: true, target, .. } => now.input = Some(written(target)),
-            Token::To { .. } => {}
-            Token::Input(text) => now.input = Some(text.clone()),
+            Token::To { text: true, target, .. } => now.input = Some(target.clone()),
+            Token::To { target, .. } => now.reads = Some(target.clone()),
+            Token::Input(text) => now.input = Some(vec![Part::Text(text.clone())]),
         }
     }
     end(&mut now, &mut out, false);
@@ -142,6 +147,10 @@ impl Lexer {
                     let pipe = self.peek(1) != Some('|');
                     self.at += if matches!(self.peek(1), Some('|' | '&')) { 2 } else { 1 };
                     self.tokens.push(Token::End { pipe });
+                }
+                '(' if self.arithmetic(self.at).is_some() => {
+                    let word = self.sum();
+                    self.tokens.push(Token::Word(word));
                 }
                 '(' => {
                     self.at += 1;
@@ -217,7 +226,7 @@ impl Lexer {
                 '<' | '>' if self.peek(1) == Some('(') => {
                     self.at += 1;
                     let inner = self.inside();
-                    word.push(Part::Sub(inner));
+                    word.push(Part::Sub(inner, false));
                 }
                 '<' | '>' => break,
                 '\\' => {
@@ -252,7 +261,7 @@ impl Lexer {
                                 }
                                 self.at += 2;
                             }
-                            '$' | '`' => self.filled(&mut word),
+                            '$' | '`' => self.filled(&mut word, true),
                             c => {
                                 text(&mut word, c);
                                 self.at += 1;
@@ -262,24 +271,21 @@ impl Lexer {
                     self.at += 1;
                 }
                 '$' if self.peek(1) == Some('\'') => {
-                    // Text with `\n` and the like in it. What the escapes stand for does not matter here.
+                    // Text with `\n` and the like in it.
                     self.at += 2;
-                    text(&mut word, "");
-                    while let Some(c) = self.peek(0) {
-                        self.at += 1;
-                        match c {
-                            '\'' => break,
-                            '\\' => {
-                                text(&mut word, self.peek(0).unwrap_or_default());
-                                self.at += 1;
-                            }
-                            c => text(&mut word, c),
-                        }
+                    let start = self.at;
+                    while self.peek(0).is_some_and(|c| c != '\'') {
+                        self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
                     }
+                    self.at = self.at.min(self.chars.len());
+                    let inner = unescape(&self.chars[start..self.at].iter().collect::<String>());
+                    // A zero byte ends the text.
+                    text(&mut word, inner.split('\0').next().unwrap_or_default());
+                    self.at += 1;
                 }
-                '$' | '`' => self.filled(&mut word),
+                '$' | '`' => self.filled(&mut word, false),
                 '~' if self.at == start && matches!(self.peek(1), None | Some('/' | ' ' | '\t' | '\n' | ';' | '&' | '|' | ')')) => {
-                    word.push(Part::Var("HOME".into()));
+                    word.push(Part::Var("HOME".into(), true));
                     self.at += 1;
                 }
                 '*' | '?' | '[' => {
@@ -300,7 +306,7 @@ impl Lexer {
     }
 
     /// Something that starts with `$` or a backtick.
-    fn filled(&mut self, word: &mut Word) {
+    fn filled(&mut self, word: &mut Word, quoted: bool) {
         if self.peek(0) == Some('`') {
             self.at += 1;
             let mut inner = String::new();
@@ -315,17 +321,14 @@ impl Lexer {
                     c => inner.push(c),
                 }
             }
-            return word.push(Part::Sub(inner));
+            return word.push(Part::Sub(inner, quoted));
         }
         self.at += 1;
         match self.peek(0) {
-            Some('(') if self.peek(1) == Some('(') => {
-                self.inside();
-                word.push(Part::Unknown);
-            }
+            Some('(') if self.arithmetic(self.at).is_some() => word.extend(self.sum()),
             Some('(') => {
                 let inner = self.inside();
-                word.push(Part::Sub(inner));
+                word.push(Part::Sub(inner, quoted));
             }
             Some('{') => {
                 let start = self.at + 1;
@@ -338,21 +341,69 @@ impl Lexer {
                     }
                 }
                 let name: String = self.chars[start..(self.at - 1).max(start)].iter().collect();
-                word.push(if is_name(&name) { Part::Var(name) } else { Part::Unknown });
+                let given = name == "@" || name == "*" || (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit()));
+                word.push(if given || is_name(&name) { Part::Var(name, quoted) } else { Part::Unknown });
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let start = self.at;
                 while self.peek(0).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
                     self.at += 1;
                 }
-                word.push(Part::Var(self.chars[start..self.at].iter().collect()));
+                word.push(Part::Var(self.chars[start..self.at].iter().collect(), quoted));
             }
-            Some(c) if c.is_ascii_digit() || "?!#@*$-".contains(c) => {
+            Some(c) if c.is_ascii_digit() || "@*".contains(c) => {
+                self.at += 1;
+                word.push(Part::Var(c.into(), quoted));
+            }
+            Some(c) if "?!#$-".contains(c) => {
                 self.at += 1;
                 word.push(Part::Unknown);
             }
             _ => text(word, '$'),
         }
+    }
+
+    /// If `((` starts here and is a sum, not a group in a group, the place right after its `))`.
+    fn arithmetic(&self, start: usize) -> Option<usize> {
+        if self.chars.get(start..start + 2)? != ['(', '('] {
+            return None;
+        }
+        let (mut at, mut depth, mut quote) = (start, 0, None);
+        while let Some(c) = self.chars.get(at).copied() {
+            at += 1;
+            match (quote, c) {
+                (_, '\\') => at += 1,
+                (None, '\'' | '"') => quote = Some(c),
+                (Some(q), c) if q == c => quote = None,
+                (None, '(') => depth += 1,
+                (None, ')') => {
+                    depth -= 1;
+                    // The bracket that closes the second one must be followed by the one that closes the first.
+                    if depth == 1 {
+                        return (self.chars.get(at) == Some(&')')).then_some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Reads the sum here. Its value is not worked out, but what it runs to get there is kept.
+    fn sum(&mut self) -> Word {
+        let end = self.arithmetic(self.at).unwrap_or(self.chars.len());
+        let mut inner = Lexer { chars: self.chars[self.at + 2..end.saturating_sub(2).max(self.at + 2)].to_vec(), at: 0, tokens: vec![], waiting: vec![] };
+        let mut word = vec![];
+        while let Some(c) = inner.peek(0) {
+            match c {
+                '$' | '`' => inner.filled(&mut word, true),
+                _ => inner.at += 1,
+            }
+        }
+        word.retain(|part| matches!(part, Part::Sub(..)));
+        word.push(Part::Unknown);
+        self.at = end;
+        word
     }
 
     /// The text between the bracket here and the one that closes it, minding quotes and `<<` documents.
@@ -365,6 +416,8 @@ impl Lexer {
                 (_, '\\') => self.at += 1,
                 (None, '\'' | '"') => quote = Some(c),
                 (Some(q), c) if q == c => quote = None,
+                // `<<` in a sum is not a document.
+                (None, '(') if depth > 0 && self.arithmetic(self.at - 1).is_some() => self.at = self.arithmetic(self.at - 1).unwrap_or(self.at),
                 (None, '(') => depth += 1,
                 (None, ')') => depth -= 1,
                 (None, '<') if self.peek(0) == Some('<') && self.peek(1) != Some('<') && self.chars.get(self.at.wrapping_sub(2)) != Some(&'<') => {
@@ -402,6 +455,103 @@ impl Lexer {
     }
 }
 
+/// What `\n`, `\x41` and the like stand for in `$'...'`, and for `printf` and `echo`.
+pub fn unescape(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(c) = chars.get(at).copied() {
+        at += 1;
+        let Some(next) = chars.get(at).copied().filter(|_| c == '\\') else {
+            out.push(c);
+            continue;
+        };
+        at += 1;
+        // A number: how many digits it may have, and of which kind.
+        let (most, base) = match next {
+            'x' => (2, 16),
+            'u' => (4, 16),
+            'U' => (8, 16),
+            '0'..='7' => {
+                at -= 1;
+                (3, 8)
+            }
+            _ => (0, 10),
+        };
+        let digits: String = chars[at..].iter().take(most).take_while(|c| c.is_digit(base)).collect();
+        if !digits.is_empty() {
+            at += digits.len();
+            out.extend(u32::from_str_radix(&digits, base).ok().and_then(char::from_u32));
+            continue;
+        }
+        match next {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'e' | 'E' => out.push('\x1b'),
+            'f' => out.push('\x0c'),
+            'v' => out.push('\x0b'),
+            '\\' | '\'' | '"' | '?' => out.push(next),
+            other => out.extend(['\\', other]),
+        }
+    }
+    out
+}
+
+/// The words that a word with `{a,b}` in it stands for, or nothing if they are more than `most`.
+/// A range such as `{1..9}` becomes a pattern, because only where it leads matters.
+pub fn braces(word: &Word, most: usize) -> Option<Vec<Word>> {
+    fn expand(mut front: Word, rest: &[Part], out: &mut Vec<Word>, most: usize) -> bool {
+        let Some(open) = rest.iter().position(|p| *p == Part::Brace('{')) else {
+            front.extend_from_slice(rest);
+            out.push(front);
+            return out.len() <= most;
+        };
+        front.extend_from_slice(&rest[..open]);
+        let (mut depth, mut choices, mut close) = (0, vec![Word::new()], None);
+        for (at, part) in rest.iter().enumerate().skip(open + 1) {
+            match part {
+                Part::Brace('}') if depth == 0 => {
+                    close = Some(at);
+                    break;
+                }
+                Part::Text(text) if depth == 0 => {
+                    for (n, piece) in text.split(',').enumerate() {
+                        if n > 0 {
+                            choices.push(vec![]);
+                        }
+                        choices.last_mut().unwrap().push(Part::Text(piece.into()));
+                    }
+                    continue;
+                }
+                Part::Brace(c) => depth += if *c == '{' { 1 } else { -1 },
+                _ => {}
+            }
+            choices.last_mut().unwrap().push(part.clone());
+        }
+        let end = |text: &str| text.parse::<i64>().is_ok() || (text.len() == 1 && text.chars().all(|c| c.is_ascii_alphabetic()));
+        let range = matches!(choices.as_slice(), [only] if matches!(only.as_slice(), [Part::Text(t)] if t.split_once("..").is_some_and(|(from, to)| end(from) && end(to.split("..").next().unwrap_or_default()))));
+        match close {
+            Some(close) if choices.len() > 1 => choices.into_iter().all(|mut choice| {
+                choice.extend_from_slice(&rest[close + 1..]);
+                expand(front.clone(), &choice, out, most)
+            }),
+            Some(close) if range => {
+                front.push(Part::Glob('*'));
+                expand(front, &rest[close + 1..], out, most)
+            }
+            // Just a bracket, as in `{}` or `HEAD@{1}`.
+            _ => {
+                front.push(Part::Brace('{'));
+                expand(front, &rest[open + 1..], out, most)
+            }
+        }
+    }
+    let mut out = vec![];
+    expand(vec![], word, &mut out, most).then_some(out)
+}
+
 pub fn is_name(text: &str) -> bool {
     !text.is_empty() && !text.starts_with(|c: char| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -436,13 +586,13 @@ mod tests {
     #[test]
     fn keeps_what_the_shell_fills_in_apart_from_text() {
         let Node::Simple(s) = &parse("rm $HOME/x \"${dir}/y\" '$z' ~/a $(pwd)/b `pwd` $1 *.txt")[0] else { panic!() };
-        assert_eq!(s.words[1], vec![Part::Var("HOME".into()), Part::Text("/x".into())]);
-        assert_eq!(s.words[2], vec![Part::Text(String::new()), Part::Var("dir".into()), Part::Text("/y".into())]);
+        assert_eq!(s.words[1], vec![Part::Var("HOME".into(), false), Part::Text("/x".into())]);
+        assert_eq!(s.words[2], vec![Part::Text(String::new()), Part::Var("dir".into(), true), Part::Text("/y".into())]);
         assert_eq!(s.words[3], vec![Part::Text("$z".into())]);
-        assert_eq!(s.words[4], vec![Part::Var("HOME".into()), Part::Text("/a".into())]);
-        assert_eq!(s.words[5], vec![Part::Sub("pwd".into()), Part::Text("/b".into())]);
-        assert_eq!(s.words[6], vec![Part::Sub("pwd".into())]);
-        assert_eq!(s.words[7], vec![Part::Unknown]);
+        assert_eq!(s.words[4], vec![Part::Var("HOME".into(), true), Part::Text("/a".into())]);
+        assert_eq!(s.words[5], vec![Part::Sub("pwd".into(), false), Part::Text("/b".into())]);
+        assert_eq!(s.words[6], vec![Part::Sub("pwd".into(), false)]);
+        assert_eq!(s.words[7], vec![Part::Var("1".into(), false)]);
         assert_eq!(s.words[8], vec![Part::Glob('*'), Part::Text(".txt".into())]);
     }
 
@@ -450,12 +600,28 @@ mod tests {
     fn reads_redirections_documents_and_groups() {
         let all = parse("bash <<EOF 2>&1\ngit push -f\nEOF\n(cd /tmp; ls) > out.txt; sh <<< 'echo hi'");
         let Node::Simple(bash) = &all[0] else { panic!() };
-        assert_eq!((simple(&all[0]), bash.input.as_deref()), (vec!["bash".to_string()], Some("git push -f\n")));
+        assert_eq!((simple(&all[0]), bash.input.as_ref().map(written)), (vec!["bash".to_string()], Some("git push -f\n".into())));
         let Node::Group(inner) = &all[1] else { panic!() };
         assert_eq!(inner.iter().map(simple).collect::<Vec<_>>(), [vec!["cd", "/tmp"], vec!["ls"]]);
         let Node::Simple(sh) = all.last().unwrap() else { panic!() };
-        assert_eq!(sh.input.as_deref(), Some("echo hi"));
+        assert_eq!(sh.input.as_ref().map(written).as_deref(), Some("echo hi"));
         let Node::Simple(cat) = &parse("cat > a.sh")[0] else { panic!() };
         assert_eq!(cat.writes.as_ref().map(written).as_deref(), Some("a.sh"));
+    }
+
+    #[test]
+    fn reads_escapes_sums_and_braces() {
+        assert_eq!(unescape(r#"a\nb\t\\\'\"\x41\101\q"#), "a\nb\t\\'\"AA\\q");
+        let all: Vec<Vec<String>> = parse("(( x = 1 << 2 ))\nls\n((a); (b))\necho $(( 1 <<\n2 ))\nls").iter().map(simple).collect();
+        assert_eq!(all, [vec![UNKNOWN], vec!["ls"], vec!["(group)"], vec!["echo", UNKNOWN], vec!["ls"]]);
+        let expand = |text: &str| {
+            let Node::Simple(s) = &parse(text)[0] else { panic!() };
+            braces(&s.words[0], 10).map(|all| all.iter().map(written).collect::<Vec<_>>())
+        };
+        assert_eq!(expand("a{b,c{d,e}}f").unwrap(), ["abf", "acdf", "acef"]);
+        assert_eq!(expand("x{1..9}").unwrap(), ["x*"]);
+        assert_eq!(expand("HEAD@{1}").unwrap(), ["HEAD@{1}"]);
+        assert_eq!(expand("{}").unwrap(), ["{}"]);
+        assert_eq!(expand("{a,b}{a,b}{a,b}{a,b}"), None);
     }
 }
