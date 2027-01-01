@@ -169,6 +169,8 @@ struct Engine {
     tidied: Instant,
     /// When every fetched repo was last brought up to date.
     fetched: Option<Instant>,
+    /// When Captain was last asked about an issue by itself, to see whether its local branch can go.
+    asked: HashMap<String, Instant>,
     watcher: Box<dyn Watcher>,
     shown: Status,
     limit: Duration,
@@ -224,6 +226,7 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         tidy_now: true,
         tidied: Instant::now(),
         fetched: None,
+        asked: HashMap::new(),
         watcher,
         shown: Status::default(),
         limit: Duration::from_secs(minutes * 60),
@@ -1143,18 +1146,18 @@ impl Engine {
 
         // The branch of a run stays while its issue is open, and goes when the issue is done.
         let used: HashSet<&str> = self.runs.iter().map(|r| r.local_branch.as_str()).collect();
-        let mut done: HashMap<String, bool> = HashMap::new();
+        let mut waiting: Vec<(&PathBuf, String, String)> = vec![];
         for repo in repos.keys() {
             for branch in git::branches_without_copy(repo) {
-                let Some(issue) = git::issue_of(&branch).filter(|_| !used.contains(branch.as_str())) else { continue };
-                if !done.contains_key(issue) {
-                    done.insert(issue.to_string(), self.finished(issue));
-                }
-                if done[issue] {
-                    // Asked here too, because finished work is what moves the default branch.
-                    git::remove_branch(repo, &branch, &ask(&mut asked, repo).unwrap_or_default());
+                if let Some(issue) = git::issue_of(&branch).filter(|_| !used.contains(branch.as_str())).map(str::to_string) {
+                    waiting.push((repo, branch, issue));
                 }
             }
+        }
+        let done = self.finished(waiting.iter().map(|(_, _, issue)| issue.as_str()).collect());
+        for (repo, branch, _) in waiting.iter().filter(|(_, _, issue)| done.contains(issue)) {
+            // Asked here too, because finished work is what moves the default branch.
+            git::remove_branch(repo, branch, &ask(&mut asked, repo).unwrap_or_default());
         }
         if !removed.is_empty() {
             removed.sort();
@@ -1164,14 +1167,34 @@ impl Engine {
         self.kept = kept;
     }
 
-    /// Whether Captain says the work on an issue is over: it is Done, Canceled or a Duplicate, or its pull request was merged.
-    fn finished(&self, issue: &str) -> bool {
-        let merged = |pr: &Value| pr["state"] == "merged" && pr["branch"] == git::remote_branch(issue).as_str();
-        self.teams.iter().filter(|t| t.status.online && !t.removed).any(|t| {
-            t.client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|found| {
-                ["done", "canceled", "duplicate"].contains(&found["status"].as_str().unwrap_or_default()) || found["pull_requests"].as_array().is_some_and(|all| all.iter().any(merged))
-            })
-        })
+    /// Those of the issues whose work is over, as Captain says: Done, Canceled or a Duplicate, or the pull request was merged.
+    /// Captain allows a computer only so many requests a minute, and agents need them. So one request tells what was finished
+    /// lately, and an issue that is not in it is asked about by itself only now and then.
+    fn finished(&mut self, issues: HashSet<&str>) -> HashSet<String> {
+        self.asked.retain(|issue, _| issues.contains(issue.as_str()));
+        let online: Vec<&Team> = self.teams.iter().filter(|t| t.status.online && !t.removed).collect();
+        if issues.is_empty() || online.is_empty() {
+            return HashSet::new();
+        }
+        const OVER: [&str; 3] = ["done", "canceled", "duplicate"];
+        let mut over = HashSet::new();
+        for team in &online {
+            if let Ok(found) = team.client.call("find_issues", json!({ "status": OVER, "limit": 100 }), None) {
+                over.extend(found["issues"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).filter(|id| issues.contains(id)).map(str::to_string));
+            }
+        }
+        for issue in issues {
+            if over.contains(issue) || self.asked.get(issue).is_some_and(|at| at.elapsed() < FETCH_EVERY) {
+                continue;
+            }
+            self.asked.insert(issue.to_string(), Instant::now());
+            let merged = |pr: &Value| pr["state"] == "merged" && pr["branch"] == git::remote_branch(issue).as_str();
+            let ended = |found: Value| OVER.contains(&found["status"].as_str().unwrap_or_default()) || found["pull_requests"].as_array().is_some_and(|all| all.iter().any(merged));
+            if online.iter().any(|t| t.client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(ended)) {
+                over.insert(issue.to_string());
+            }
+        }
+        over
     }
 
     /// Runs once at the start: stops what a killed Captain left running, and deletes logs older than two weeks.
