@@ -190,6 +190,9 @@ function home() {
       bar, used(s.usage), running,
       !running.length && el("div", { class: "empty" }, s.problem || (s.paused ? "" : "Agents start by themselves when an issue is ready for them."))));
     if (s.problem && running.length) scroll.append(sec(el("div", { class: "label" }, "Something is wrong"), sub(s.problem, "wrap")));
+    // An issue that waits for a person holds no worker, so it is listed apart from the running ones.
+    if (asking.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for an answer"),
+      asking.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
     if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
       queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
   }
@@ -207,8 +210,17 @@ function changeFolder() {
   const before = look.folder;
   ask("choose_folder").then(() => { if (look.folder !== before) { moved = before; draw(); } });
 }
+// A folder that already holds the person's own checkouts gets a warning, and never a refusal: the choice stays theirs.
+function checkoutsWarning() {
+  const found = look.checkouts || [];
+  if (!found.length) return null;
+  const shown = found.slice(0, 3), more = found.length - shown.length;
+  const names = shown.join(", ") + (more ? " and " + more + " more" : "");
+  return el("div", { class: "band wrap" }, "This folder already holds git checkouts of your own (" + names + "). Agents work anywhere inside the workspace folder, so they could change them. A folder that only Captain uses is safer.");
+}
 function workspace(hint) {
   return [
+    checkoutsWarning(),
     el("div", { class: "row" }, svg(ICONS.folder, "folder"),
       el("div", { class: "grow" }, el("div", { class: "sub" }, "Workspace folder"), el("div", { class: "label cut", title: look.folder }, look.folder)),
       btn("Change…", changeFolder)),

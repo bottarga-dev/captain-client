@@ -145,17 +145,22 @@ mod tests {
         assert_eq!(ensure(&workspace, "acme/web", way, "gh").unwrap(), place);
         // A copy for a run can be made from it, as for a repo the person chose.
         assert!(!crate::git::prepare(&place, &workspace.join("work/acme-web/GAL-1-abcdef"), "captain-local/GAL-1-abcdef", "GAL-1", "main").unwrap());
+        assert!(workspace.join("work/acme-web/GAL-1-abcdef/a.txt").is_file());
+        // Work that was pushed from the copy is on GitHub, so the copy goes. Work that was only committed stays.
         let copy = workspace.join("work/acme-web/GAL-1-abcdef");
-        assert!(copy.join("a.txt").is_file());
-        // The copy stays while its work is only here, and goes once the work is pushed the way agents push it.
-        let clean_up = || crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap();
-        std::fs::write(copy.join("b.txt"), "b").unwrap();
-        assert!(!clean_up());
-        run(&copy, &["add", "."]);
-        run(&copy, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "work"]);
-        assert!(!clean_up());
+        let commit = |text: &str| {
+            std::fs::write(copy.join("a.txt"), text).unwrap();
+            run(&copy, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-am", text]);
+        };
+        // Work that was not even committed stays too, although the commit under it is on GitHub.
+        std::fs::write(copy.join("a.txt"), "not committed").unwrap();
+        assert!(!crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
+        commit("b");
         run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
-        assert!(clean_up());
+        commit("c");
+        assert!(!crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
+        run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
+        assert!(crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
         assert!(!copy.exists());
 
         let refused = reach("acme/secret", "gh").unwrap_err();

@@ -36,6 +36,8 @@ pub struct Look {
     teams: Vec<Team>,
     /// The one folder agents work in.
     folder: String,
+    /// The person's own git checkouts that agents could reach from that folder, by name. The window warns about them.
+    checkouts: Vec<String>,
     repos: Vec<Repo>,
     quiet: Vec<Kind>,
     address: Option<String>,
@@ -76,6 +78,7 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         status,
         teams: config.teams.iter().map(|t| Team { id: t.team().into(), name: t.name.clone(), site: format!("{}/t/{}", t.url, t.slug), machine: t.machine.clone() }).collect(),
         folder: config.workspace().display().to_string(),
+        checkouts: setup::checkouts(&config.workspace()),
         repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
         quiet: choices.quiet.into_iter().collect(),
         address: choices.address,
