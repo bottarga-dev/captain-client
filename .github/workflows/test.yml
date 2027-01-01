@@ -51,7 +51,7 @@ jobs:
         with: { persist-credentials: false }
       - if: env.HAS_KEY == 'true'
         uses: actions/checkout@v4
-        with: { repository: bottarga-uk/captain, ssh-key: "${{ secrets.CAPTAIN_READ_KEY }}", path: server, persist-credentials: false }
+        with: { repository: bottarga-dev/captain, ssh-key: "${{ secrets.CAPTAIN_READ_KEY }}", path: server, persist-credentials: false }
       - if: env.HAS_KEY == 'true'
         uses: actions/setup-node@v4
         with: { node-version: 22 }

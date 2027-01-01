@@ -58,7 +58,7 @@ impl Stopper {
     pub fn stop(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
-    fn asked(&self) -> bool {
+    pub(crate) fn asked(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 }
@@ -182,7 +182,7 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(first) = job.first_on_path {
-        command.env("PATH", crate::hooks::path(first));
+        command.env("PATH", crate::hooks::path(first, None));
     }
     if !job.use_api_key {
         // With a key in the environment, runs would be billed to it instead of the subscription.

@@ -89,8 +89,8 @@ pub fn protect(copy: &Path, hooks: &Path, default_branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// The `PATH` of a run: the stand-in for `gh` first, then everything the daemon itself has.
-pub fn path(bin: &Path) -> std::ffi::OsString {
-    let rest = std::env::var_os("PATH").unwrap_or_default();
+/// The `PATH` of a run: the stand-in for `gh` first, then `own` if the run was given one, or everything the daemon itself has.
+pub fn path(bin: &Path, own: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let rest = own.or_else(|| std::env::var_os("PATH")).unwrap_or_default();
     std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&rest).filter(|dir| dir != bin))).unwrap_or(rest)
 }

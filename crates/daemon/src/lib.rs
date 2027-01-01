@@ -10,6 +10,7 @@ pub mod merge;
 pub mod release;
 pub mod repos;
 pub mod rules;
+pub mod screen;
 pub mod setup;
 pub mod summary;
 pub mod usage;

@@ -62,7 +62,7 @@ pub struct RunStatus {
     pub doing: String,
     /// The team's pages on the website, to link to.
     pub site: String,
-    /// It asked its owner something and waits for the answer.
+    /// It asked a person something and waits for the answer. It holds no worker while it waits.
     pub asking: bool,
 }
 
@@ -149,7 +149,7 @@ struct Engine {
     said: HashSet<(&'static str, String)>,
     /// Release steps in progress, by team, release, repo and step.
     releasing: HashSet<String>,
-    /// Runs whose conversation can go on, once a worker is free.
+    /// Runs whose conversation can go on, once a worker is free: after an answer, a restart or a reminder. They go ahead of new issues.
     resume: Vec<String>,
     events: Sender<Event>,
     paused: bool,
@@ -407,7 +407,7 @@ impl Engine {
     fn report(&self, team: &Team, stopping: bool) -> Value {
         let id = team.connection.team();
         json!({
-            "tool": "Claude Code", "stopping": stopping,
+            "tool": self.config.agent.as_ref().filter(|a| !a.program.is_empty()).map_or("Claude Code", |a| if a.name.is_empty() { a.program.as_str() } else { a.name.as_str() }), "stopping": stopping,
             // This computer fetches repos itself, so it can work on every repo of the team that GitHub lets it read.
             "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
@@ -491,15 +491,25 @@ impl Engine {
 
         let id = team.connection.team().to_string();
         let sessions = answer["sessions"].as_array().cloned().unwrap_or_default();
+        let mut changed = false;
         for run in self.runs.iter().filter(|r| r.team == id).cloned().collect::<Vec<_>>() {
             let Some(theirs) = sessions.iter().find(|s| s["id"] == run.session.as_str()) else {
                 // Finished, taken back, or run out. Either way this issue is no longer ours.
                 self.drop_run(&run.session);
                 continue;
             };
+            // Captain knows whether the question is still open. A waiting run holds no worker, here or there.
+            let asking = theirs["state"] == "awaiting_input";
+            if run.asking != asking && let Some(ours) = self.runs.iter_mut().find(|r| r.session == run.session) {
+                ours.asking = asking;
+                changed = true;
+            }
             if theirs["state"] == "active" && !self.active.contains_key(&run.session) && !self.resume.contains(&run.session) {
                 self.resume.push(run.session.clone());
             }
+        }
+        if changed {
+            self.save();
         }
         if !self.paused && self.paused_until.is_none() {
             if answer["captain_run"].is_object() {
@@ -687,6 +697,7 @@ impl Engine {
             started: false,
             answers_seen: 0,
             nudged: false,
+            asking: false,
             since: now(),
             turns: 0,
             running: false,
@@ -858,6 +869,10 @@ impl Engine {
 
     /// Starts or continues the conversation of a run.
     fn go_on(&mut self, session: &str) {
+        // One agent per issue: a run that has a process never gets a second one.
+        if self.active.contains_key(session) {
+            return;
+        }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let Some(team) = self.teams.iter().find(|t| t.connection.team() == self.runs[at].team) else { return };
         let (url, client) = (team.connection.url.clone(), team.client.clone());
@@ -886,6 +901,11 @@ impl Engine {
                 // The next report shows what became of it.
                 Err(_) => return,
             };
+            if now["state"] == "awaiting_input" {
+                // Still a question without an answer. It goes on when Captain says the answer is there.
+                self.runs[at].asking = true;
+                return self.save();
+            }
             let answers = now["answers"].as_array().cloned().unwrap_or_default();
             // A note the team wrote for every agent since this one last read it.
             let note = (now["note"]["at"].as_i64().unwrap_or(0) > self.runs[at].note_seen).then(|| team_note(&now["note"])).flatten();
@@ -909,7 +929,12 @@ impl Engine {
             } else {
                 "You were interrupted. Check the state of your files and carry on with the issue.".into()
             };
-            next + &note.unwrap_or_default()
+            let next = next + &note.unwrap_or_default();
+            // A program that cannot go on with its last conversation starts anew, so it is told the issue again.
+            match &self.config.agent {
+                Some(agent) if agent.resume.is_empty() => format!("{}\n\nYou worked on this before, in this same copy of the repo. Since then:\n\n{next}", self.runs[at].prompt),
+                _ => next,
+            }
         };
         let run = self.runs[at].clone();
         // Set again at every turn: for a copy made before there was a hook, and for one whose setting a run changed.
@@ -925,6 +950,7 @@ impl Engine {
         };
         // Saved before the agent starts, so that a Captain which dies now knows at its next start that a turn was under way.
         self.runs[at].started = true;
+        self.runs[at].asking = false;
         self.runs[at].running = true;
         self.runs[at].interrupted = false;
         self.save();
@@ -933,6 +959,8 @@ impl Engine {
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
         let bin = self.tools.bin.clone();
+        // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
+        let agent = self.config.agent.clone().filter(|a| !a.program.is_empty());
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -948,9 +976,13 @@ impl Engine {
                 limit,
                 first_on_path: Some(&bin),
             };
-            let how = claude::run(&job, &stopper, |words| {
+            let tell = |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
-            });
+            };
+            let how = match &agent {
+                Some(agent) => crate::screen::run(&job, agent, &stopper, tell),
+                None => claude::run(&job, &stopper, tell),
+            };
             // Not starting at all is about this computer, not about the issue.
             let how = how.unwrap_or_else(Ended::Account);
             let _ = events.send(Event::Ended { session: run.session, how });
@@ -990,6 +1022,10 @@ impl Engine {
             }
         };
         if state == "awaiting_input" {
+            // The conversation, the copy of the repo and what was answered so far stay in the run. Its worker is free
+            // from here on, and the answer brings the run back ahead of new issues.
+            self.runs[at].asking = true;
+            self.save();
             self.said.insert(("question", issue.clone()));
             return self.watcher.notice(Notice::Question { issue, title });
         }
@@ -1104,9 +1140,9 @@ impl Engine {
                 title: r.title.clone(),
                 repo: r.repo.clone(),
                 since: active.map_or(r.since, |a| a.since),
-                doing: active.map_or("Waiting".into(), |a| a.doing.clone()),
+                doing: active.map_or(if r.asking { "Waiting for an answer" } else { "Waiting for a free worker" }.into(), |a| a.doing.clone()),
                 site: team.map(|t| format!("{}/t/{}", t.connection.url, t.connection.slug)).unwrap_or_default(),
-                asking: active.is_none() && r.started && !self.resume.contains(&r.session) && team.is_some_and(|t| t.known),
+                asking: active.is_none() && r.asking,
             }
         };
         let status = Status {

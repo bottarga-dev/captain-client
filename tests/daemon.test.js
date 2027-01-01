@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
 
 const here = process.cwd(), server = process.env.CAPTAIN_SERVER && resolve(process.env.CAPTAIN_SERVER);
-const fakeClaude = resolve("tests/fake-claude.js");
+const fakeClaude = resolve("tests/fake-claude.js"), fakeScreenAgent = resolve("tests/fake-screen-agent.js");
 // The Worker's own test helper starts it, and expects to run from inside the captain checkout.
 if (server) process.chdir(server);
 const { SITE, signIn } = server ? await import(pathToFileURL(join(server, "tests/site.js")).href) : {};
@@ -245,6 +245,51 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await stop();
 }, { timeout: 300_000 });
 
+test("an agent program that only draws a screen works on an issue", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  const own = join(box, "screen"), remotes = join(own, "remotes"), bare = join(remotes, "acme", "web.git"), seed = join(own, "seed"), screenHome = join(own, "home");
+  git("init", "-q", "--bare", "-b", "main", bare);
+  git("clone", "-q", bare, seed);
+  writeFileSync(join(seed, "readme.md"), "hello");
+  git("-C", seed, "add", "-A");
+  git("-C", seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
+  git("-C", seed, "push", "-q", "origin", "HEAD:main");
+
+  const ada = await signIn("screener");
+  const { slug } = (await ada.send("/api/teams", { name: "Screens", issue_key: "SC" })).data;
+  const call = (op, input) => ada.call(slug, op, input);
+  await call("link_repo", { id: 1 });
+  await call("create_project", { name: "P", repos: [1] });
+  const { token, agent } = await call("create_machine", { name: "terminal" });
+  // There is no stand-in for gh here, so nothing is asked about branch rules: that would reach GitHub itself.
+  const screenEnv = { ...env, CAPTAIN_HOME: screenHome, CAPTAIN_GIT_BASE: `file://${remotes}`, CAPTAIN_ASK_RULES: undefined };
+  mkdirSync(screenHome);
+  execFileSync(program, ["connect", SITE], { env: screenEnv, input: token, encoding: "utf8" });
+  execFileSync(program, ["folder", join(own, "work folder")], { env: screenEnv, encoding: "utf8" });
+  const config = join(screenHome, "config.json");
+  // No Claude Code here at all: the issue can only be done by the program in the terminal.
+  const described = { name: "Stand-in", program: fakeScreenAgent, args: ["--tools={url}"], ready: ["ready>"], busy: ["esc to interrupt"], limit: ["usage limit"], quiet: 1 };
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: join(own, "no-claude-here"), agent: described }));
+
+  // The issue talks about a usage limit. The program shows it back on its screen, and that is not a limit.
+  const issue = (await call("save_issue", { title: "Warn near the usage limit", status: "todo" })).number;
+  let said = "";
+  const running = spawn(program, ["run"], { env: screenEnv });
+  for (const s of [running.stdout, running.stderr]) s.on("data", (d) => (said += d));
+  try {
+    for (let i = 0; (await call("get_issue", { issue })).status !== "in_review"; i++) {
+      if (i > 150) throw new Error(`The issue did not reach review\n${said}`);
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.equal(git("-C", bare, "show", `captain/SC-${issue}:work.txt`), "screen: Warn near the usage limit");
+    const machine = (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
+    assert.equal(machine.paused_until ?? 0, 0);
+    assert.equal(machine.tool, "Stand-in");
+  } finally {
+    await new Promise((done) => { running.on("exit", done); running.kill("SIGTERM"); });
+  }
+}, { timeout: 120_000 });
+
 test("a computer connects by signing in on the website, with nothing to paste", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
   execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
   const ada = await signIn("browser");
@@ -279,3 +324,76 @@ test("a computer connects by signing in on the website, with nothing to paste", 
   const kept = JSON.parse(readFileSync(join(fresh, "config.json"), "utf8")).teams;
   assert.deepEqual(kept.map((t) => [t.name, t.url]), [["Harbour", SITE]]);
 });
+
+test("an issue that waits for an answer frees its worker", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  // Its own team, repo and computer, so it does not lean on the test above.
+  const remotes = join(box, "one worker remotes"), repo = join(remotes, "acme", "web.git"), first = join(box, "one worker clone"), own = join(box, "one worker home");
+  git("init", "-q", "--bare", "-b", "main", repo);
+  git("clone", "-q", repo, first);
+  writeFileSync(join(first, "readme.md"), "hello");
+  git("-C", first, "add", "-A");
+  git("-C", first, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
+  git("-C", first, "push", "-q", "origin", "HEAD:main");
+
+  const ada = await signIn("waiter");
+  const { slug } = (await ada.send("/api/teams", { name: "Wait", issue_key: "WT" })).data;
+  const call = (op, input) => ada.call(slug, op, input);
+  await call("link_repo", { id: 1 });
+  await call("create_project", { name: "P", repos: [1] });
+  const { token, agent } = await call("create_machine", { name: "small" });
+  await call("update_agent", { id: agent.id, workers: 1 });
+  mkdirSync(own);
+  // There is no stand-in for gh here either.
+  const mine = { ...env, CAPTAIN_HOME: own, CAPTAIN_GIT_BASE: `file://${remotes}`, CAPTAIN_ASK_RULES: undefined };
+  const captain = (args, input = "") => execFileSync(program, args, { env: mine, input, encoding: "utf8" });
+  captain(["connect", SITE], token);
+  captain(["folder", join(box, "one worker folder")]);
+  const config = join(own, "config.json");
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude }));
+
+  let said = "";
+  const until = async (what, check) => {
+    for (let i = 0; i < 150; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`Not reached: ${what}\n${said}`);
+  };
+  const add = async (title) => (await call("save_issue", { title, status: "todo" })).number;
+  const issue = (n) => call("get_issue", { issue: n });
+  const pushed = (n) => git("-C", repo, "show", `captain/WT-${n}:work.txt`);
+  const conversations = () => readdirSync(own).filter((f) => f.startsWith("conversation-")).map((f) => readFileSync(join(own, f), "utf8"));
+  const shown = () => JSON.parse(readFileSync(join(own, "status.json"), "utf8"));
+
+  // One worker and two ready issues. The first one asks a question.
+  const [ask, easy] = [await add("Ask"), await add("Easy")];
+  const small = spawn(program, ["run"], { env: mine });
+  for (const s of [small.stdout, small.stderr]) s.on("data", (d) => (said += d));
+  try {
+    // Nobody answers, and the second issue is done by the same worker.
+    await until("the second issue is done while the first waits", async () => (await issue(easy)).status === "in_review");
+    assert.equal(pushed(easy), "easy");
+    const waiting = await issue(ask);
+    assert.deepEqual([waiting.status, waiting.session.state, waiting.session.agent], ["in_progress", "awaiting_input", agent.id]);
+    assert.equal((await call("needs_me")).questions.length, 1);
+    // The computer shows the waiting issue apart from running ones, and its worker as free.
+    await until("the worker shows as free", () => shown().running.length === 0);
+    assert.deepEqual(shown().waiting.map((r) => [r.issue, r.asking]), [[`WT-${ask}`, true]]);
+    assert.match(captain(["status"]), new RegExp(`0 of 1 workers busy[^]*WT-${ask} Ask \\(waits for an answer\\)`));
+
+    // The answer continues the first issue, in the conversation it had and in the copy of the repo it had.
+    const before = conversations().find((c) => c.includes("Title: Ask"));
+    assert.ok(before && !before.includes("The answer:"));
+    await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
+    await until("the answer is used", async () => (await issue(ask)).status === "in_review");
+    assert.equal(pushed(ask), "chose blue");
+    const all = conversations();
+    assert.equal(all.length, 2);
+    assert.ok(all.find((c) => c.includes("Title: Ask")).includes("You asked: Red or blue?\nThe answer: blue"));
+    // One agent per issue: the server never gave the waiting issue a second claim.
+    assert.equal((await issue(ask)).activity.filter((a) => a.body === "todo to in_progress").length, 1);
+  } finally {
+    await new Promise((done) => { small.on("exit", done); small.kill("SIGTERM"); });
+  }
+}, { timeout: 120_000 });
