@@ -83,7 +83,7 @@ say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", 
 writeFileSync(join(process.env.CAPTAIN_HOME, `worked-in-${conversation}`), process.cwd());
 if (title === "Easy") await finish("easy");
 // Hands the issue in with a commit that never left this computer.
-if (title === "Unpushed") {
+if (title === "Never pushed") {
   writeFileSync("work.txt", "unpushed");
   execSync("git add -A && git -c user.name=t -c user.email=t@t commit -qm work");
   await tool("finish_issue", { summary: "unpushed" });

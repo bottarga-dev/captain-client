@@ -105,8 +105,8 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   assert.match(branchOf(easy), new RegExp(`^captain-local/DR-${easy}-\\w+$`));
 
   // Work that GitHub does not have is never removed, and the person reads why it was kept.
-  const [unpushed, uncommitted] = [await add("Unpushed"), await add("Uncommitted")];
-  await until("a copy with a commit that was not pushed is kept", () => keptWhy(unpushed) === "1 commit was not pushed to GitHub");
+  const [neverPushed, uncommitted] = [await add("Never pushed"), await add("Uncommitted")];
+  await until("a copy with a commit that was not pushed is kept", () => keptWhy(neverPushed) === "1 commit was not pushed to GitHub");
   await until("a copy with a file that is not committed is kept", () => keptWhy(uncommitted) === "1 file is not committed");
   assert.equal(copies().length, 2);
   assert.equal(readFileSync(join(copyOf(uncommitted), "notes.txt"), "utf8"), "not committed");
@@ -148,7 +148,7 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "Mended" });
   await until("the work is tested and handed in", async () => (await status(damaged)) === "in_review");
   assert.ok((await activity(damaged)).some((b) => b.startsWith("The tests passed before the hand-in:")));
-  await until("the copies are removed again", () => copies().length === 0);
+  await until("the copies are removed again, except the two that hold work", () => copies().length === 2 && copyOf(neverPushed) && copyOf(uncommitted));
 
   // A captain orders a column, on a machine whose owner allowed it. This one puts the newest first.
   const project = (await call("get_team")).projects[0].id;
@@ -174,7 +174,7 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await call("set_reviewer", { project, machine: agent.id });
   await call("update_project", { id: project, approvals: { done: false } });
   // The person pushes the one and tidies the other. The next look removes both, with nobody deleting a folder.
-  git("-C", copyOf(unpushed), "push", "-q", "origin", `HEAD:refs/heads/captain/DR-${unpushed}`);
+  git("-C", copyOf(neverPushed), "push", "-q", "origin", `HEAD:refs/heads/captain/DR-${neverPushed}`);
   rmSync(join(copyOf(uncommitted), "notes.txt"));
   const reviewed = await add("Easy");
   await until("the work is handed in", async () => (await status(reviewed)) === "in_review");
