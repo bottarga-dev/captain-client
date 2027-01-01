@@ -334,3 +334,75 @@ test("a computer connects by signing in on the website, with nothing to paste", 
   const kept = JSON.parse(readFileSync(join(fresh, "config.json"), "utf8")).teams;
   assert.deepEqual(kept.map((t) => [t.name, t.url]), [["Harbour", SITE]]);
 });
+
+test("an issue that waits for an answer frees its worker", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  // Its own team, repo and computer, so it does not lean on the test above.
+  const remotes = join(box, "one worker remotes"), repo = join(remotes, "acme", "web.git"), first = join(box, "one worker clone"), own = join(box, "one worker home");
+  git("init", "-q", "--bare", "-b", "main", repo);
+  git("clone", "-q", repo, first);
+  writeFileSync(join(first, "readme.md"), "hello");
+  git("-C", first, "add", "-A");
+  git("-C", first, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
+  git("-C", first, "push", "-q", "origin", "HEAD:main");
+
+  const ada = await signIn("waiter");
+  const { slug } = (await ada.send("/api/teams", { name: "Wait", issue_key: "WT" })).data;
+  const call = (op, input) => ada.call(slug, op, input);
+  await call("link_repo", { id: 1 });
+  await call("create_project", { name: "P", repos: [1] });
+  const { token, agent } = await call("create_machine", { name: "small" });
+  await call("update_agent", { id: agent.id, workers: 1 });
+  mkdirSync(own);
+  const mine = { ...env, CAPTAIN_HOME: own, CAPTAIN_GIT_BASE: `file://${remotes}` };
+  const captain = (args, input = "") => execFileSync(program, args, { env: mine, input, encoding: "utf8" });
+  captain(["connect", SITE], token);
+  captain(["folder", join(box, "one worker folder")]);
+  const config = join(own, "config.json");
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude }));
+
+  let said = "";
+  const until = async (what, check) => {
+    for (let i = 0; i < 150; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`Not reached: ${what}\n${said}`);
+  };
+  const add = async (title) => (await call("save_issue", { title, status: "todo" })).number;
+  const issue = (n) => call("get_issue", { issue: n });
+  const pushed = (n) => git("-C", repo, "show", `captain/WT-${n}:work.txt`);
+  const conversations = () => readdirSync(own).filter((f) => f.startsWith("conversation-")).map((f) => readFileSync(join(own, f), "utf8"));
+  const shown = () => JSON.parse(readFileSync(join(own, "status.json"), "utf8"));
+
+  // One worker and two ready issues. The first one asks a question.
+  const [ask, easy] = [await add("Ask"), await add("Easy")];
+  const small = spawn(program, ["run"], { env: mine });
+  for (const s of [small.stdout, small.stderr]) s.on("data", (d) => (said += d));
+  try {
+    // Nobody answers, and the second issue is done by the same worker.
+    await until("the second issue is done while the first waits", async () => (await issue(easy)).status === "in_review");
+    assert.equal(pushed(easy), "easy");
+    const waiting = await issue(ask);
+    assert.deepEqual([waiting.status, waiting.session.state, waiting.session.agent], ["in_progress", "awaiting_input", agent.id]);
+    assert.equal((await call("needs_me")).questions.length, 1);
+    // The computer shows the waiting issue apart from running ones, and its worker as free.
+    await until("the worker shows as free", () => shown().running.length === 0);
+    assert.deepEqual(shown().waiting.map((r) => [r.issue, r.asking]), [[`WT-${ask}`, true]]);
+    assert.match(captain(["status"]), new RegExp(`0 of 1 workers busy[^]*WT-${ask} Ask \\(waits for an answer\\)`));
+
+    // The answer continues the first issue, in the conversation it had and in the copy of the repo it had.
+    const before = conversations().find((c) => c.includes("Title: Ask"));
+    assert.ok(before && !before.includes("The answer:"));
+    await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
+    await until("the answer is used", async () => (await issue(ask)).status === "in_review");
+    assert.equal(pushed(ask), "chose blue");
+    const all = conversations();
+    assert.equal(all.length, 2);
+    assert.ok(all.find((c) => c.includes("Title: Ask")).includes("You asked: Red or blue?\nThe answer: blue"));
+    // One agent per issue: the server never gave the waiting issue a second claim.
+    assert.equal((await issue(ask)).activity.filter((a) => a.body === "todo to in_progress").length, 1);
+  } finally {
+    await new Promise((done) => { small.on("exit", done); small.kill("SIGTERM"); });
+  }
+}, { timeout: 120_000 });
