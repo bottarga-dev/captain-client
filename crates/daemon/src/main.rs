@@ -49,7 +49,10 @@ fn sign_in() -> Result<()> {
     let started = setup::sign_in(&setup::site())?;
     println!("To connect this computer, open this page on any device and sign in with GitHub:\n\n  {}\n\nand enter the code {}\n\nWaiting for you to approve there. The code lasts ten minutes.", started.anywhere, started.code);
     // On a computer with a screen the page opens by itself, with the code filled in. On a server nothing happens.
-    let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&started.page).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    // Only for a person at a terminal. A script or a test gets the address in words and no browser tab.
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::env::var_os("CAPTAIN_NO_BROWSER").is_none() {
+        let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&started.page).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
     for _ in 0..300 {
         std::thread::sleep(std::time::Duration::from_secs(2));
         if let Some((connection, machine)) = setup::finish_sign_in(&home, &started)? {
