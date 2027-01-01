@@ -18,7 +18,8 @@ const { SITE, signIn } = server ? await import(pathToFileURL(join(server, "tests
 
 const box = mkdtempSync(join(tmpdir(), "captain-daemon-")), home = join(box, "home"), origin = join(box, "remotes", "acme", "web.git"), clone = join(box, "clone"), folder = join(box, "work folder");
 // The daemon fetches acme/web from here in place of GitHub.
-const env = { ...process.env, CAPTAIN_HOME: home, CAPTAIN_GIT_BASE: `file://${join(box, "remotes")}`, ANTHROPIC_API_KEY: "must-not-leak" };
+// CAPTAIN_ASK_RULES: the repo is not on GitHub, and the daemon still asks the stand-in for gh about its branch rules.
+const env = { ...process.env, CAPTAIN_HOME: home, CAPTAIN_GIT_BASE: `file://${join(box, "remotes")}`, CAPTAIN_ASK_RULES: "1", ANTHROPIC_API_KEY: "must-not-leak" };
 const program = resolve(here, process.env.CARGO_TARGET_DIR ?? "target", "debug/captain");
 const captain = (args, input = "") => execFileSync(program, args, { env, input, encoding: "utf8" });
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -57,7 +58,9 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   // A stand-in for GitHub's program, which writes down what it was asked to merge.
   const gh = join(box, "gh"), merged = join(box, "merged.txt");
   // The stand-in for gh writes down what it was asked, and keeps each release as a file that says whether it is a draft.
-  writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${merged}"\ncase "$1 $2" in\n"release view") cat "${box}/release-$3" 2>/dev/null || exit 1;;\n"release create") cat > "${box}/notes-$3"; echo true > "${box}/release-$3";;\n"release edit") echo false > "${box}/release-$3";;\nesac\n`);
+  // Asked about the rules of the default branch, it answers as GitHub does for a branch that has none.
+  const rules = `case "$1 $2" in\n"api repos/acme/web/rules/"*) echo "[]"; exit 0;;\n"api repos/acme/web/branches/"*) echo "gh: Branch not protected (HTTP 404)" >&2; exit 1;;\nesac\n`;
+  writeFileSync(gh, `#!/bin/sh\n${rules}echo "$@" >> "${merged}"\ncase "$1 $2" in\n"release view") cat "${box}/release-$3" 2>/dev/null || exit 1;;\n"release create") cat > "${box}/notes-$3"; echo true > "${box}/release-$3";;\n"release edit") echo false > "${box}/release-$3";;\nesac\n`);
   chmodSync(gh, 0o755);
   writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude, gh }));
 
@@ -84,10 +87,21 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   assert.ok(prompts.length > 0 && prompts.every((p) => p.includes("<team-note>\nDo not change public routes\n</team-note>")));
   assert.equal(pushed(easy), "easy");
   await until("the machine shows as online", async () => (await machine()).online);
+  // GitHub has no rule for the default branch, and the person hears which repo that is: at the computer and on the Machines page.
+  await until("the unprotected branch is named on the Machines page", async () => /^acme\/web: the branch main is not protected on GitHub/.test((await machine()).problem ?? ""));
+  assert.match(heard, /acme\/web is not protected on GitHub\. acme\/web: the branch main is not protected/);
+  await until("captain status names it too", () => /acme\/web: the branch main is not protected on GitHub/.test(captain(["status"])));
   await until("an agent that stops too early is reminded once", async () => (await status(forgetful)) === "in_review");
 
   // A question ends the run, and the answer continues the same conversation.
   await until("the question arrives", async () => (await call("needs_me")).questions.length === 1);
+  // The copy of an issue under way refuses pushes that an agent must never make, whatever starts them.
+  const [waiting] = readdirSync(join(folder, "work/acme-web")).filter((name) => name.startsWith(`DR-${ask}-`)).map((name) => join(folder, "work/acme-web", name));
+  assert.equal(git("-C", waiting, "config", "core.hooksPath"), join(home, "guard/hooks"));
+  const finished = git("-C", origin, "rev-parse", `captain/DR-${easy}`), main = git("-C", origin, "rev-parse", "main");
+  assert.throws(() => git("-C", waiting, "push", "origin", `${finished}:main`), /Captain refused this push/);
+  assert.throws(() => git("-C", waiting, "push", "--force", "origin", `HEAD:refs/heads/captain/DR-${easy}`), /Captain refused this push/);
+  assert.deepEqual([git("-C", origin, "rev-parse", "main"), git("-C", origin, "rev-parse", `captain/DR-${easy}`)], [main, finished]);
   await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
   await until("the answer is used", async () => (await status(ask)) === "in_review");
   assert.equal(pushed(ask), "chose blue");
@@ -288,7 +302,8 @@ test("an agent program that only draws a screen works on an issue", { skip: !ser
   await call("link_repo", { id: 1 });
   await call("create_project", { name: "P", repos: [1] });
   const { token, agent } = await call("create_machine", { name: "terminal" });
-  const screenEnv = { ...env, CAPTAIN_HOME: screenHome, CAPTAIN_GIT_BASE: `file://${remotes}` };
+  // There is no stand-in for gh here, so nothing is asked about branch rules: that would reach GitHub itself.
+  const screenEnv = { ...env, CAPTAIN_HOME: screenHome, CAPTAIN_GIT_BASE: `file://${remotes}`, CAPTAIN_ASK_RULES: undefined };
   mkdirSync(screenHome);
   execFileSync(program, ["connect", SITE], { env: screenEnv, input: token, encoding: "utf8" });
   execFileSync(program, ["folder", join(own, "work folder")], { env: screenEnv, encoding: "utf8" });
@@ -372,7 +387,8 @@ test("an issue that waits for an answer frees its worker", { skip: !server && "s
   const { token, agent } = await call("create_machine", { name: "small" });
   await call("update_agent", { id: agent.id, workers: 1 });
   mkdirSync(own);
-  const mine = { ...env, CAPTAIN_HOME: own, CAPTAIN_GIT_BASE: `file://${remotes}` };
+  // There is no stand-in for gh here either.
+  const mine = { ...env, CAPTAIN_HOME: own, CAPTAIN_GIT_BASE: `file://${remotes}`, CAPTAIN_ASK_RULES: undefined };
   const captain = (args, input = "") => execFileSync(program, args, { env: mine, input, encoding: "utf8" });
   captain(["connect", SITE], token);
   captain(["folder", join(box, "one worker folder")]);

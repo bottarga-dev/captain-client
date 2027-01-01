@@ -388,7 +388,7 @@ mod tests {
                 sh(&self.run.repo_path, &["worktree", "remove", "--force", self.run.folder.to_str().unwrap()]);
                 sh(&self.run.repo_path, &["branch", "-D", &self.run.local_branch]);
             }
-            git::prepare(&self.run.repo_path, &self.run.folder, &self.run.local_branch, "CAP-1", "main").unwrap();
+            git::prepare(&self.run.repo_path, &self.run.folder, &self.run.local_branch, "CAP-1", "main", None).unwrap();
             self.run.attempts = attempts;
             self.run.plan = Some(plan(&self.run.repo_path, "main"));
         }

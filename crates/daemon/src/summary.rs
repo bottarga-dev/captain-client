@@ -84,6 +84,7 @@ pub fn words(notice: &Notice, now: i64) -> (Kind, String, String) {
         Notice::HandedOver { issue, title } => (Kind::HandedOver, format!("{issue} is ready for review"), title.clone()),
         Notice::LimitReached { until } => (Kind::Limit, "The subscription limit is reached".into(), format!("Work goes on in {}", minutes(*until, now))),
         Notice::Problem(why) => (Kind::Problem, "Captain has a problem".into(), why.clone()),
+        Notice::Unprotected { repo, words } => (Kind::Problem, format!("{repo} is not protected on GitHub"), words.clone()),
         Notice::Needs { kind, issue, title } => {
             let (kind, words) = match kind.as_str() {
                 "question" => (Kind::Question, format!("{issue} has a question for you")),

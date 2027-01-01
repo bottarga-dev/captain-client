@@ -20,6 +20,16 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### Force pushes, the default branch and merges
+
+Agents are told never to push to the default branch, never to force push and never to merge. Three things stand behind that, because a script an agent writes can do any of them without anyone reading the command.
+
+- Every copy gets a `pre-push` hook. git runs it for every push from the copy, whatever program started it, and the hook refuses a push to the default branch, a force push that drops commits, and deleting a branch on GitHub. The repo's own hooks run after it as before. The hook is set for the copy alone, so your own checkout of the same repo is not touched.
+- Every run finds a stand-in for GitHub's program first on its `PATH`. It refuses `gh pr merge` and the calls of `gh api` that merge, delete a branch or move one by force, and hands everything else to the real `gh`.
+- Both stop accidents only. A run can push with `--no-verify`, which skips every hook, change its copy's git settings, call the real `gh` by its full path, or talk to GitHub without either program. The tests that run before a hand-in (below) use your login shell, which can put the real `gh` first again; the hook still holds there. What holds for every program on every computer is a rule on GitHub. So Captain asks GitHub, when it first sees a repo and from time to time after, whether the default branch forbids force pushes and requires a pull request. A repo without such a rule is named in the app, by `captain run` and `captain status`, in a notification, and on the Machines page. Add the rule in the repo under Settings, Rules; the warning goes within ten minutes.
+
+Captain asks with `gh`, so `gh` must be installed and signed in for the check. Rulesets can be read by anyone who can read the repo. The older branch protection shows its details to admins of the repo only: if the branch has one and this computer's sign-in cannot read it, Captain says nothing about that repo. The stand-in for `gh` and the hook need a Mac or Linux.
+
 ### Tests before review
 
 A repo can say how it is tested, in a file named `.captain.json` at its top:

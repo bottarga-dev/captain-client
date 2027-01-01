@@ -127,6 +127,10 @@ pub fn run(job: &Job, agent: &Agent, stopper: &Stopper, mut progress: impl FnMut
     for (key, value) in &agent.env {
         command.env(key, fill(value));
     }
+    // After the program's own settings, so that a `PATH` set there does not put the real gh in front.
+    if let Some(first) = job.first_on_path {
+        command.env("PATH", crate::hooks::path(first, agent.env.get("PATH").map(|own| fill(own).into())));
+    }
     // Set when Captain itself was started from inside Claude Code.
     command.env_remove("CLAUDECODE");
     let mut child = pair.slave.spawn_command(command).map_err(|e| format!("{name} did not start: {e}"))?;
@@ -311,7 +315,7 @@ mod tests {
 
     #[cfg(unix)]
     fn turn(agent: &Agent, root: &std::path::Path, prompt: &str, resume: bool) -> (Ended, Vec<String>) {
-        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), settings: None };
+        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), first_on_path: Some(&root.join("guard")), settings: None };
         let mut said = Vec::new();
         let ended = run(&job, agent, &Stopper::default(), |words| said.push(words)).unwrap();
         (ended, said)
@@ -341,6 +345,16 @@ mod tests {
         (agent.args, agent.resume) = (vec!["new".into(), "{prompt}".into()], vec!["resume".into(), "--last".into(), "{prompt}".into()]);
         assert_eq!(turn(&agent, &root, "carry on", true).0, Ended::Finished(String::new()));
         assert_eq!(std::fs::read_to_string(root.join("got.txt")).unwrap(), "resume --last carry on");
+
+        // The stand-in for gh comes first on its PATH, also when the program is given a PATH of its own.
+        let body = "printf '%s' \"$PATH\" > got.txt\nprintf 'ready> '\nread task\nprintf '\\nworking\\n'\nsleep 2\nprintf '\\033[2J\\033[Hready> '\nread more\n";
+        let mut agent = stand_in(&root, body);
+        let guard = root.join("guard");
+        assert_eq!(turn(&agent, &root, "anything", false).0, Ended::Finished(String::new()));
+        assert!(std::fs::read_to_string(root.join("got.txt")).unwrap().starts_with(&format!("{}:", guard.display())));
+        agent.env.insert("PATH".into(), "/usr/bin:/bin".into());
+        assert_eq!(turn(&agent, &root, "anything", false).0, Ended::Finished(String::new()));
+        assert_eq!(std::fs::read_to_string(root.join("got.txt")).unwrap(), format!("{}:/usr/bin:/bin", guard.display()));
 
         // Its own words about a limit end the turn as a limit, and a program that dies says its last words.
         let agent = stand_in(&root, "printf 'ready> '\nread task\nprintf '\\nError: limit reached, try later\\n'\nsleep 30\n");
