@@ -16,6 +16,10 @@ const MINUTE: i64 = 60_000;
 const SYNC_EVERY: Duration = Duration::from_secs(30);
 /// Many issues can become ready at once. Waiting a moment answers them with one round of requests.
 const SETTLE: Duration = Duration::from_millis(500);
+/// How often copies that were kept are looked at again, when nothing else asks for it.
+const TIDY_EVERY: Duration = Duration::from_secs(60);
+/// How often the default branch of every fetched repo is brought up to date.
+const FETCH_EVERY: Duration = Duration::from_secs(600);
 /// A run during which Captain died this often in a row is given back: something in it may be what brings the computer down.
 const CRASHES: u32 = 3;
 
@@ -30,8 +34,8 @@ pub struct Status {
     pub paused: bool,
     pub paused_until: Option<i64>,
     pub problem: Option<String>,
-    /// Copies of a repo that hold work which is not on GitHub.
-    pub kept: Vec<String>,
+    /// Copies of a repo that hold work which is not on GitHub, each with the reason it was kept.
+    pub kept: Vec<Kept>,
     /// Tokens the Claude subscription used lately, on this computer, in and outside Captain.
     #[serde(default)]
     pub usage: Usage,
@@ -39,6 +43,13 @@ pub struct Status {
     #[serde(default)]
     pub needs: usize,
     pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub folder: String,
+    /// Such as "2 files are not committed", so the person can decide what to do with it.
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +86,8 @@ pub enum Notice {
     Needs { kind: String, issue: String, title: String },
     /// What already waited for the person when Captain started.
     Waiting { count: usize },
+    /// Copies of finished work were removed from this computer. Everything in them is on GitHub.
+    Removed { issues: Vec<String> },
 }
 
 pub enum Event {
@@ -150,7 +163,14 @@ struct Engine {
     problem: Option<String>,
     /// Whether this computer can read each repo on GitHub, by lower-case name: the way in, or why not and when that was found.
     access: HashMap<String, std::result::Result<repos::Way, (String, Instant)>>,
-    kept: Vec<String>,
+    kept: Vec<Kept>,
+    /// Something ended, so the copies are looked at in this round.
+    tidy_now: bool,
+    tidied: Instant,
+    /// When every fetched repo was last brought up to date.
+    fetched: Option<Instant>,
+    /// When Captain was last asked about an issue by itself, to see whether its local branch can go.
+    asked: HashMap<String, Instant>,
     watcher: Box<dyn Watcher>,
     shown: Status,
     limit: Duration,
@@ -203,6 +223,10 @@ pub fn start(home: Home, watcher: Box<dyn Watcher>) -> Result<Handle> {
         problem: None,
         access: HashMap::new(),
         kept: vec![],
+        tidy_now: true,
+        tidied: Instant::now(),
+        fetched: None,
+        asked: HashMap::new(),
         watcher,
         shown: Status::default(),
         limit: Duration::from_secs(minutes * 60),
@@ -298,6 +322,8 @@ impl Engine {
                 if let Some(t) = self.teams.iter().find(|t| t.connection.team() == team) {
                     let _ = t.client.call("merge_result", json!({ "issue": issue, "ok": outcome.ok, "again": outcome.again, "note": outcome.note }), None);
                 }
+                // A merge finishes the issue and moves the default branch.
+                self.tidy_now |= outcome.ok;
                 self.merging.remove(&(team, issue));
             }
             Event::Released { team, work, outcome } => {
@@ -365,6 +391,7 @@ impl Engine {
             self.paused_until = None;
             self.problem = None;
         }
+        let mut synced = false;
         for i in 0..self.teams.len() {
             if self.teams[i].removed || self.teams[i].due > Instant::now() {
                 continue;
@@ -372,6 +399,10 @@ impl Engine {
             self.teams[i].due = Instant::now() + SYNC_EVERY.mul_f64(jitter().clamp(0.8, 1.2));
             self.sync(i);
             self.fill(i);
+            synced = true;
+        }
+        if self.tidy_now || (synced && self.tidied.elapsed() >= TIDY_EVERY) {
+            self.clean();
         }
     }
 
@@ -812,7 +843,7 @@ impl Engine {
             return;
         }
         // Without a connection, the version fetched with the copy is used.
-        let _ = git::refresh(&run.repo_path, &run.default_branch);
+        let _ = git::fetch_branch(&run.repo_path, &run.default_branch);
         let plan = check::plan(&run.repo_path, &run.default_branch);
         let say = |body: String| {
             let _ = client.call("log_activity", json!({ "session": run.session, "type": "error", "body": body }), None);
@@ -1049,7 +1080,7 @@ impl Engine {
         self.save();
     }
 
-    /// Forgets a run that is no longer ours, and removes its copy of the repo if nothing in it would be lost.
+    /// Forgets a run that is no longer ours. Its copy of the repo is then looked at with the others, in this round.
     fn drop_run(&mut self, session: &str) {
         self.resume.retain(|s| s != session);
         if let Some(active) = self.active.get(session) {
@@ -1067,22 +1098,107 @@ impl Engine {
         {
             check::compare(&tally, attempts);
         }
-        if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch, &run.issue).unwrap_or(false) {
-            self.kept.push(run.folder.display().to_string());
-        }
+        self.tidy_now = true;
         self.save();
     }
 
-    /// Runs once at the start: stops what a killed Captain left running, finds copies that were kept earlier, and deletes logs older than two weeks.
-    fn tidy(&mut self) {
-        let list = |folder: std::path::PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+    /// The client's own housekeeping, so that nobody deletes copies by hand: removes every copy that no run uses once
+    /// GitHub has all that is in it, removes the local branch of an issue that is done, and keeps the default branch of
+    /// the repos it fetched at GitHub's. A copy with work that GitHub lacks stays, with the reason.
+    fn clean(&mut self) {
+        self.tidy_now = false;
+        self.tidied = Instant::now();
+        let workspace = self.config.workspace();
+        let default_of = |name: &str| self.teams.iter().filter(|t| !t.removed).find_map(|t| t.branches.get(&name.to_lowercase()).cloned());
+        let repos = repos_here(&workspace, &self.config.repos, default_of);
+        // What GitHub has, asked once per repo and only when something depends on it.
+        let mut asked: HashMap<PathBuf, Result<HashSet<String>>> = HashMap::new();
+        let ask = |asked: &mut HashMap<PathBuf, Result<HashSet<String>>>, repo: &PathBuf| asked.entry(repo.clone()).or_insert_with(|| git::refresh(repo, repos.get(repo).and_then(|keep| keep.as_deref()))).clone();
+        let own: Vec<&PathBuf> = repos.iter().filter(|(_, keep)| keep.is_some()).map(|(repo, _)| repo).collect();
+        if !own.is_empty() && self.fetched.is_none_or(|at| at.elapsed() >= FETCH_EVERY) {
+            self.fetched = Some(Instant::now());
+            for repo in own {
+                let _ = ask(&mut asked, repo);
+            }
+        }
+
+        let busy: HashSet<&PathBuf> = self.runs.iter().map(|r| &r.folder).chain(self.sides.values().filter_map(|s| s.copy.as_ref().map(|(_, folder)| folder))).collect();
         // Copies made before there was a working folder lie in Captain's own folder.
-        self.kept = list(self.home.0.join("work"))
-            .chain(list(self.config.workspace().join("work")))
-            .flat_map(list)
-            .filter(|folder| !self.runs.iter().any(|r| r.folder == *folder))
-            .map(|folder| folder.display().to_string())
-            .collect();
+        let copies: Vec<PathBuf> = list(self.home.0.join("work")).chain(list(workspace.join("work"))).flat_map(list).filter(|folder| ours(folder) && !busy.contains(folder)).collect();
+        let (mut kept, mut removed) = (vec![], vec![]);
+        for folder in copies {
+            // Files that are not committed keep a copy whatever GitHub has, so it is not asked.
+            let left = git::uncommitted(&folder).and_then(|changed| match changed {
+                Some(why) => Ok(Some(why)),
+                None => match ask(&mut asked, &git::home(&folder)?) {
+                    Ok(pulls) => git::clean_up(&folder, &pulls),
+                    Err(why) => Ok(Some(format!("GitHub could not be asked whether it has this work. {why}"))),
+                },
+            });
+            match left {
+                Ok(None) => removed.extend(folder.file_name().and_then(|name| git::issue_of(name.to_str()?)).map(str::to_string)),
+                Ok(Some(why)) => kept.push(Kept { folder: folder.display().to_string(), why }),
+                // Only an empty folder can go without a look inside.
+                Err(_) if std::fs::remove_dir(&folder).is_ok() => {}
+                Err(why) => kept.push(Kept { folder: folder.display().to_string(), why: format!("Captain could not read it as a copy of a repo. {why}") }),
+            }
+        }
+
+        // The branch of a run stays while its issue is open, and goes when the issue is done.
+        let used: HashSet<&str> = self.runs.iter().map(|r| r.local_branch.as_str()).collect();
+        let mut waiting: Vec<(&PathBuf, String, String)> = vec![];
+        for repo in repos.keys() {
+            for branch in git::branches_without_copy(repo) {
+                if let Some(issue) = git::issue_of(&branch).filter(|_| !used.contains(branch.as_str())).map(str::to_string) {
+                    waiting.push((repo, branch, issue));
+                }
+            }
+        }
+        let done = self.finished(waiting.iter().map(|(_, _, issue)| issue.as_str()).collect());
+        for (repo, branch, _) in waiting.iter().filter(|(_, _, issue)| done.contains(issue)) {
+            // Asked here too, because finished work is what moves the default branch.
+            git::remove_branch(repo, branch, &ask(&mut asked, repo).unwrap_or_default());
+        }
+        if !removed.is_empty() {
+            removed.sort();
+            removed.dedup();
+            self.watcher.notice(Notice::Removed { issues: removed });
+        }
+        self.kept = kept;
+    }
+
+    /// Those of the issues whose work is over, as Captain says: Done, Canceled or a Duplicate, or the pull request was merged.
+    /// Captain allows a computer only so many requests a minute, and agents need them. So one request tells what was finished
+    /// lately, and an issue that is not in it is asked about by itself only now and then.
+    fn finished(&mut self, issues: HashSet<&str>) -> HashSet<String> {
+        self.asked.retain(|issue, _| issues.contains(issue.as_str()));
+        let online: Vec<&Team> = self.teams.iter().filter(|t| t.status.online && !t.removed).collect();
+        if issues.is_empty() || online.is_empty() {
+            return HashSet::new();
+        }
+        const OVER: [&str; 3] = ["done", "canceled", "duplicate"];
+        let mut over = HashSet::new();
+        for team in &online {
+            if let Ok(found) = team.client.call("find_issues", json!({ "status": OVER, "limit": 100 }), None) {
+                over.extend(found["issues"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).filter(|id| issues.contains(id)).map(str::to_string));
+            }
+        }
+        for issue in issues {
+            if over.contains(issue) || self.asked.get(issue).is_some_and(|at| at.elapsed() < FETCH_EVERY) {
+                continue;
+            }
+            self.asked.insert(issue.to_string(), Instant::now());
+            let merged = |pr: &Value| pr["state"] == "merged" && pr["branch"] == git::remote_branch(issue).as_str();
+            let ended = |found: Value| OVER.contains(&found["status"].as_str().unwrap_or_default()) || found["pull_requests"].as_array().is_some_and(|all| all.iter().any(merged));
+            if online.iter().any(|t| t.client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(ended)) {
+                over.insert(issue.to_string());
+            }
+        }
+        over
+    }
+
+    /// Runs once at the start: stops what a killed Captain left running, and deletes logs older than two weeks.
+    fn tidy(&mut self) {
         // A Captain that was killed leaves its agents running, with nobody listening. They are stopped before their conversations go on.
         for folder in list(self.home.0.join("runs")) {
             claude::stop_leftover(&folder);
@@ -1156,6 +1272,41 @@ impl Engine {
     }
 }
 
+/// Whether a folder is named as the copies are that this program makes. Anything else a person put there is left alone.
+fn ours(folder: &std::path::Path) -> bool {
+    let name = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    folder.is_dir() && (git::issue_of(name).is_some() || name.starts_with("review-"))
+}
+
+/// The linked repos on this computer, each with the branch to keep at GitHub's. Only the repos that the client fetched
+/// into the working folder have one: in a repo that a person added, the default branch may hold their own commits.
+fn repos_here(workspace: &std::path::Path, added: &[crate::store::Repo], default_of: impl Fn(&str) -> Option<String>) -> HashMap<PathBuf, Option<String>> {
+    let mut found = HashMap::new();
+    // A link, or a folder that is no repo, can lead git to a repo elsewhere. That one is not the client's.
+    let root = workspace.join("repos").canonicalize().unwrap_or_else(|_| workspace.join("repos"));
+    for owner in list(root.clone()) {
+        for folder in list(owner.clone()) {
+            let name = format!("{}/{}", owner.file_name().unwrap_or_default().to_string_lossy(), folder.file_stem().unwrap_or_default().to_string_lossy());
+            if let (Some(branch), Ok(repo)) = (default_of(&name), git::home(&folder))
+                && repo.starts_with(&root)
+            {
+                found.insert(repo, Some(branch));
+            }
+        }
+    }
+    for repo in added.iter().filter(|r| default_of(&r.name).is_some()) {
+        if let Ok(home) = git::home(&repo.path) {
+            found.entry(home).or_insert(None);
+        }
+    }
+    found
+}
+
+/// What a folder holds, or nothing if it cannot be read.
+fn list(folder: PathBuf) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path())
+}
+
 fn first_prompt(issue: &Value, id: &str, default_branch: &str, earlier: bool) -> String {
     let branch = git::remote_branch(id);
     let mut out = format!(
@@ -1195,4 +1346,54 @@ fn team_note(note: &Value) -> Option<String> {
 
 fn release_key(team: &str, work: &Value) -> String {
     format!("{team} {} {} {}", work["release"], work["repo"], work["step"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn run(folder: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(folder).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn only_the_main_of_a_fetched_repo_is_moved() {
+        let root = std::env::temp_dir().join(format!("captain-engine-{}", crate::uuid()));
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+        run(&root, &["clone", "--quiet", origin.to_str().unwrap(), "seed"]);
+        let seed = root.join("seed");
+        run(&seed, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        run(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+
+        // One repo that the client fetched, and one without files that a person keeps and works in through a worktree.
+        let workspace = root.join("folder");
+        let fetched = workspace.join("repos/acme/web.git");
+        let theirs = root.join("theirs.git");
+        for repo in [&fetched, &theirs] {
+            run(&root, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        }
+        let tree = root.join("tree");
+        run(&theirs, &["worktree", "add", "--quiet", tree.to_str().unwrap(), "main"]);
+        run(&tree, &["commit", "--quiet", "--allow-empty", "-m", "never pushed"]);
+        let own_work = run(&tree, &["rev-parse", "HEAD"]);
+        run(&tree, &["checkout", "--quiet", "-b", "other"]);
+        run(&seed, &["commit", "--quiet", "--allow-empty", "-m", "second"]);
+        run(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+
+        let added = [crate::store::Repo { name: "acme/app".into(), path: tree }];
+        let repos = repos_here(&workspace, &added, |_| Some("main".into()));
+        assert_eq!(repos.len(), 2);
+        for (repo, keep) in &repos {
+            git::refresh(repo, keep.as_deref()).unwrap();
+        }
+        assert_eq!(run(&fetched, &["rev-parse", "main"]), run(&origin, &["rev-parse", "main"]));
+        assert_eq!(run(&theirs, &["rev-parse", "main"]), own_work);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

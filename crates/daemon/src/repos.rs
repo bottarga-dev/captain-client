@@ -155,9 +155,10 @@ mod tests {
         commit("b");
         run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
         commit("c");
-        assert!(!crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
+        let look = || crate::git::clean_up(&copy, &crate::git::refresh(&place, Some("main")).unwrap()).unwrap();
+        assert_eq!(look().as_deref(), Some("1 commit was not pushed to GitHub"));
         run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
-        assert!(crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
+        assert_eq!(look(), None);
         assert!(!copy.exists());
 
         let refused = reach("acme/secret", "gh").unwrap_err();

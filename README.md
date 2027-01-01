@@ -18,7 +18,7 @@ You do not choose repos. Agents work in one folder, `~/Captain` unless you pick 
 
 To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries git's own sign-in for https, then the sign-in of GitHub's program `gh`, then an SSH key. If GitHub refuses a repo, nothing is fetched: the app and the Machines page say which repo was refused and to run `gh auth login`, Captain stops giving this computer issues of that repo (other computers still get them, and the issue is not counted as failed), and the daemon asks GitHub again every ten minutes. If you already have a checkout you want used instead, `captain repo add <folder>` still works.
 
- Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
+Agents push to a branch named `captain/<issue>`. You never delete copies by hand: the daemon removes a copy by itself once the run is over and GitHub has everything in it, and removes the run's local branch once the issue is Done, Canceled or a Duplicate, or its pull request was merged. It asks GitHub first and never goes by what it remembers. A copy with files that are not committed, or with commits that were not pushed, is kept and listed with the reason, by `captain status` and in the app. It is looked at again every minute, so it goes by itself once you have committed and pushed, or thrown away, what was left. The daemon also keeps the default branch of each repo it fetched at GitHub's, so every new copy starts from the current one. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
 ### Tests before review
 
