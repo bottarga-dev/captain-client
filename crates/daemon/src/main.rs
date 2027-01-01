@@ -109,7 +109,7 @@ fn describe(status: &Status) -> Vec<String> {
         format!("  {} ({state}){}", t.name, t.problem.as_ref().map_or(String::new(), |p| format!(": {p}")))
     }));
     lines.extend(status.running.iter().map(|r| format!("  {} {}", r.issue, r.title)));
-    lines.extend(status.waiting.iter().map(|r| format!("  {} {} (waiting)", r.issue, r.title)));
+    lines.extend(status.waiting.iter().map(|r| format!("  {} {} ({})", r.issue, r.title, if r.asking { "waits for an answer" } else { "waits for a free worker" })));
     if status.usage.week > 0 {
         lines.push(format!("Claude used {} tokens in the last five hours, {} this week", usage::short(status.usage.five_hours), usage::short(status.usage.week)));
     }
