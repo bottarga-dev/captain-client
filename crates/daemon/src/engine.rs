@@ -20,6 +20,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 const TIDY_EVERY: Duration = Duration::from_secs(60);
 /// How often the default branch of every fetched repo is brought up to date.
 const FETCH_EVERY: Duration = Duration::from_secs(600);
+/// A run during which Captain died this often in a row is given back: something in it may be what brings the computer down.
+const CRASHES: u32 = 3;
 
 /// What the menu bar app and `captain status` show.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -68,7 +70,7 @@ pub struct RunStatus {
     pub doing: String,
     /// The team's pages on the website, to link to.
     pub site: String,
-    /// It asked its owner something and waits for the answer.
+    /// It asked a person something and waits for the answer. It holds no worker while it waits.
     pub asking: bool,
 }
 
@@ -153,7 +155,7 @@ struct Engine {
     said: HashSet<(&'static str, String)>,
     /// Release steps in progress, by team, release, repo and step.
     releasing: HashSet<String>,
-    /// Runs whose conversation can go on, once a worker is free.
+    /// Runs whose conversation can go on, once a worker is free: after an answer, a restart or a reminder. They go ahead of new issues.
     resume: Vec<String>,
     events: Sender<Event>,
     paused: bool,
@@ -363,6 +365,12 @@ impl Engine {
         for active in self.active.values() {
             active.stopper.stop();
         }
+        // Written down before waiting for them, so that the next start tells each agent it was cut short.
+        for run in self.runs.iter_mut().filter(|r| r.running) {
+            run.running = false;
+            run.interrupted = true;
+        }
+        self.save();
         let started = Instant::now();
         while !self.active.is_empty() && started.elapsed() < Duration::from_secs(15) {
             if let Ok(Event::Ended { session, .. }) = inbox.recv_timeout(Duration::from_secs(1)) {
@@ -398,7 +406,7 @@ impl Engine {
     fn report(&self, team: &Team, stopping: bool) -> Value {
         let id = team.connection.team();
         json!({
-            "tool": "Claude Code", "stopping": stopping,
+            "tool": self.config.agent.as_ref().filter(|a| !a.program.is_empty()).map_or("Claude Code", |a| if a.name.is_empty() { a.program.as_str() } else { a.name.as_str() }), "stopping": stopping,
             // This computer fetches repos itself, so it can work on every repo of the team that GitHub lets it read.
             "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
@@ -480,15 +488,25 @@ impl Engine {
 
         let id = team.connection.team().to_string();
         let sessions = answer["sessions"].as_array().cloned().unwrap_or_default();
+        let mut changed = false;
         for run in self.runs.iter().filter(|r| r.team == id).cloned().collect::<Vec<_>>() {
             let Some(theirs) = sessions.iter().find(|s| s["id"] == run.session.as_str()) else {
                 // Finished, taken back, or run out. Either way this issue is no longer ours.
                 self.drop_run(&run.session);
                 continue;
             };
+            // Captain knows whether the question is still open. A waiting run holds no worker, here or there.
+            let asking = theirs["state"] == "awaiting_input";
+            if run.asking != asking && let Some(ours) = self.runs.iter_mut().find(|r| r.session == run.session) {
+                ours.asking = asking;
+                changed = true;
+            }
             if theirs["state"] == "active" && !self.active.contains_key(&run.session) && !self.resume.contains(&run.session) {
                 self.resume.push(run.session.clone());
             }
+        }
+        if changed {
+            self.save();
         }
         if !self.paused && self.paused_until.is_none() {
             if answer["captain_run"].is_object() {
@@ -640,7 +658,12 @@ impl Engine {
             started: false,
             answers_seen: 0,
             nudged: false,
+            asking: false,
             since: now(),
+            turns: 0,
+            running: false,
+            interrupted: false,
+            crashes: 0,
         });
         self.save();
         self.go_on(&session);
@@ -777,7 +800,7 @@ impl Engine {
                 self.problem = Some(format!("Claude Code cannot work: {why}"));
                 Some("Claude Code could not work on that computer".into())
             }
-            Ended::Service(why) | Ended::Failed(why) => Some(why),
+            Ended::Service(why) | Ended::Failed(why) | Ended::Lost(why) => Some(why),
             Ended::TimedOut => Some("The run took too long".into()),
             Ended::Stopped => Some("The computer stopped the run".into()),
         };
@@ -790,19 +813,58 @@ impl Engine {
         }
     }
 
+    /// Gives an issue back when its run cannot go on, and forgets the run.
+    fn hand_back(&mut self, session: &str, note: String, failed: bool) {
+        let Some(run) = self.runs.iter().find(|r| r.session == session).cloned() else { return };
+        let Some(team) = self.teams.iter().find(|t| t.connection.team() == run.team) else { return };
+        let input = json!({ "session": session, "note": note, "failed": failed });
+        if let Err(Fault::Unreachable(_)) = team.client.call("release_issue", input, None) {
+            // Still ours as far as Captain knows. The next report brings the run up again.
+            return;
+        }
+        self.watcher.notice(Notice::Failed { issue: run.issue, title: run.title, why: note });
+        self.drop_run(session);
+    }
+
     /// Starts or continues the conversation of a run.
     fn go_on(&mut self, session: &str) {
+        // One agent per issue: a run that has a process never gets a second one.
+        if self.active.contains_key(session) {
+            return;
+        }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let Some(team) = self.teams.iter().find(|t| t.connection.team() == self.runs[at].team) else { return };
-        let url = team.connection.url.clone();
+        let (url, client) = (team.connection.url.clone(), team.client.clone());
+        if self.runs[at].crashes >= CRASHES {
+            let note = format!("This computer stopped {CRASHES} times in a row in the middle of this issue, so the agent did not try again. Pushed work is on the branch");
+            return self.hand_back(session, note, true);
+        }
+        // The copy can be gone after a restart: deleted by hand, or with the whole working folder.
+        let mut restored = None;
+        if !self.runs[at].folder.join(".git").exists() {
+            let run = &self.runs[at];
+            let default_branch = team.branches.get(&run.repo.to_lowercase()).map(String::as_str);
+            match git::restore(&run.repo_path, &run.folder, &run.local_branch, &run.issue, default_branch) {
+                Ok(from) => restored = Some(from),
+                Err(why) => {
+                    let note = format!("The agent's copy of the repo was removed from the computer and could not be made again, so it cannot go on. {why}. Pushed work is on the branch");
+                    return self.hand_back(session, note, false);
+                }
+            }
+        }
         let prompt = if !self.runs[at].started {
             self.runs[at].prompt.clone()
         } else {
-            let now = match team.client.call("log_activity", json!({ "session": session }), None) {
+            let now = match client.call("log_activity", json!({ "session": session }), None) {
                 Ok(now) => now,
                 // The next report shows what became of it.
                 Err(_) => return,
             };
+            if now["state"] == "awaiting_input" {
+                // Still a question without an answer. It goes on when Captain says the answer is there.
+                self.runs[at].asking = true;
+                return self.save();
+            }
             let answers = now["answers"].as_array().cloned().unwrap_or_default();
             // A note the team wrote for every agent since this one last read it.
             let note = (now["note"]["at"].as_i64().unwrap_or(0) > self.runs[at].note_seen).then(|| team_note(&now["note"])).flatten();
@@ -815,15 +877,23 @@ impl Engine {
                 .map(|a| format!("You asked: {}\nThe answer: {}", a["question"].as_str().unwrap_or_default(), a["answer"].as_str().unwrap_or_default()))
                 .collect();
             self.runs[at].answers_seen = answers.len();
+            let gone = restored.map(|from| format!("Your copy of the repo was removed from the computer while you were away. It was made again from {from}, and whatever was not committed is gone. "));
             let next: String = if !new.is_empty() {
                 self.runs[at].nudged = false;
-                format!("Your team answered.\n\n{}\n\nCarry on with the issue.", new.join("\n\n"))
-            } else if self.runs[at].nudged {
+                format!("Your team answered.\n\n{}\n\n{}Carry on with the issue.", new.join("\n\n"), gone.unwrap_or_default())
+            } else if let Some(gone) = gone {
+                format!("You were interrupted. {gone}Check the state of your files and carry on with the issue.")
+            } else if self.runs[at].nudged && !self.runs[at].interrupted {
                 "You stopped, but the issue is still open. If the work is done and pushed, call finish_issue now. If you need a decision, call ask_human. If you cannot go on, call release_issue and say why.".into()
             } else {
                 "You were interrupted. Check the state of your files and carry on with the issue.".into()
             };
-            next + &note.unwrap_or_default()
+            let next = next + &note.unwrap_or_default();
+            // A program that cannot go on with its last conversation starts anew, so it is told the issue again.
+            match &self.config.agent {
+                Some(agent) if agent.resume.is_empty() => format!("{}\n\nYou worked on this before, in this same copy of the repo. Since then:\n\n{next}", self.runs[at].prompt),
+                _ => next,
+            }
         };
         let run = self.runs[at].clone();
         let run_folder = match self.home.run_folder(session) {
@@ -833,12 +903,18 @@ impl Engine {
                 return;
             }
         };
+        // Saved before the agent starts, so that a Captain which dies now knows at its next start that a turn was under way.
         self.runs[at].started = true;
+        self.runs[at].asking = false;
+        self.runs[at].running = true;
+        self.runs[at].interrupted = false;
         self.save();
         let stopper = Stopper::default();
         self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
+        // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
+        let agent = self.config.agent.clone().filter(|a| !a.program.is_empty());
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -853,9 +929,13 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
-            let how = claude::run(&job, &stopper, |words| {
+            let tell = |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
-            });
+            };
+            let how = match &agent {
+                Some(agent) => crate::screen::run(&job, agent, &stopper, tell),
+                None => claude::run(&job, &stopper, tell),
+            };
             // Not starting at all is about this computer, not about the issue.
             let how = how.unwrap_or_else(Ended::Account);
             let _ = events.send(Event::Ended { session: run.session, how });
@@ -870,6 +950,13 @@ impl Engine {
             return self.side_ended(session, side, how);
         }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
+        self.runs[at].running = false;
+        self.runs[at].interrupted = matches!(how, Ended::Stopped | Ended::TimedOut);
+        if !matches!(how, Ended::Stopped | Ended::Lost(_)) {
+            self.runs[at].turns += 1;
+            self.runs[at].crashes = 0;
+        }
+        self.save();
         let run = self.runs[at].clone();
         let Some(team) = self.teams.iter().find(|t| t.connection.team() == run.team) else { return };
         let client = team.client.clone();
@@ -888,6 +975,10 @@ impl Engine {
             }
         };
         if state == "awaiting_input" {
+            // The conversation, the copy of the repo and what was answered so far stay in the run. Its worker is free
+            // from here on, and the answer brings the run back ahead of new issues.
+            self.runs[at].asking = true;
+            self.save();
             self.said.insert(("question", issue.clone()));
             return self.watcher.notice(Notice::Question { issue, title });
         }
@@ -914,6 +1005,17 @@ impl Engine {
                 self.paused_until = Some(now() + 2 * MINUTE);
                 self.problem = Some(format!("Claude has a problem right now: {why}"));
                 give_back("Claude was not available. Pushed work is on the branch".into(), false);
+            }
+            // Captain died before Claude Code had kept anything of the first turn, so nothing is lost by beginning it again.
+            Ended::Lost(_) if run.turns == 0 => {
+                self.runs[at].started = false;
+                self.runs[at].conversation = uuid();
+                self.resume.push(session.into());
+            }
+            Ended::Lost(why) => {
+                let why = format!("Claude Code no longer has the agent's conversation on this computer, so it cannot go on where it was. {why}");
+                give_back(format!("{why}. Pushed work is on the branch"), false);
+                self.watcher.notice(Notice::Failed { issue, title, why });
             }
             Ended::Finished(why) | Ended::Failed(why) => {
                 give_back(format!("The agent stopped without finishing. {why}"), true);
@@ -1031,8 +1133,18 @@ impl Engine {
         })
     }
 
-    /// Runs once at the start: deletes logs older than two weeks.
+    /// Runs once at the start: stops what a killed Captain left running, and deletes logs older than two weeks.
     fn tidy(&mut self) {
+        // A Captain that was killed leaves its agents running, with nobody listening. They are stopped before their conversations go on.
+        for folder in list(self.home.0.join("runs")) {
+            claude::stop_leftover(&folder);
+        }
+        for run in self.runs.iter_mut().filter(|r| r.running) {
+            run.running = false;
+            run.interrupted = true;
+            run.crashes += 1;
+        }
+        self.save();
         for folder in list(self.home.0.join("runs")) {
             let old = folder.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(14 * 86_400)));
             if old && !self.runs.iter().any(|r| folder.ends_with(&r.session)) {
@@ -1061,9 +1173,9 @@ impl Engine {
                 title: r.title.clone(),
                 repo: r.repo.clone(),
                 since: active.map_or(r.since, |a| a.since),
-                doing: active.map_or("Waiting".into(), |a| a.doing.clone()),
+                doing: active.map_or(if r.asking { "Waiting for an answer" } else { "Waiting for a free worker" }.into(), |a| a.doing.clone()),
                 site: team.map(|t| format!("{}/t/{}", t.connection.url, t.connection.slug)).unwrap_or_default(),
-                asking: active.is_none() && r.started && !self.resume.contains(&r.session) && team.is_some_and(|t| t.known),
+                asking: active.is_none() && r.asking,
             }
         };
         let status = Status {

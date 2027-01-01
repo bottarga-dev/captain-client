@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LOG: usize = 50_000_000;
+/// The file in a run's folder that names the agent's process while it runs.
+const LEFTOVER: &str = "pid";
 
 pub struct Job<'a> {
     pub program: &'a str,
@@ -40,6 +42,8 @@ pub enum Ended {
     /// The service had a problem that is not the issue's fault.
     Service(String),
     Failed(String),
+    /// Claude Code no longer has the conversation that was to go on.
+    Lost(String),
     TimedOut,
     Stopped,
 }
@@ -52,7 +56,7 @@ impl Stopper {
     pub fn stop(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
-    fn asked(&self) -> bool {
+    pub(crate) fn asked(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 }
@@ -112,9 +116,12 @@ impl Story {
         if self.finished && !self.error && clean_exit {
             return Ended::Finished(self.text);
         }
+        // Claude Code says this on its error output and nothing else. The same words in an agent's own answer mean nothing.
+        let lost = !self.finished && self.text.trim().is_empty() && last_error.contains("No conversation found");
         let why = [self.text, last_error].into_iter().find(|t| !t.trim().is_empty()).unwrap_or_else(|| "Claude Code stopped without saying why".into());
         let why: String = why.trim().chars().take(1000).collect();
         match self.category.as_str() {
+            _ if lost => Ended::Lost(why),
             _ if self.limited => Ended::Limit { until: self.limit_until.filter(|t| *t > now()) },
             "rate_limit" => Ended::Limit { until: self.limit_until.filter(|t| *t > now()) },
             "authentication_failed" | "billing_error" | "oauth_org_not_allowed" => Ended::Account(why),
@@ -180,6 +187,8 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().map_err(|e| format!("Claude Code did not start: {e}"))?;
+    // Written down at once, so that a Captain that is killed can find and stop this agent when it starts again.
+    let _ = std::fs::write(job.run_folder.join(LEFTOVER), format!("{} {}", child.id(), job.conversation));
 
     let mut stdin = child.stdin.take().ok_or("no input")?;
     let prompt = job.prompt.to_string();
@@ -234,6 +243,7 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
     }
     let status = end(&mut child, cut_short.is_some());
     let _ = std::fs::remove_file(&connection);
+    let _ = std::fs::remove_file(job.run_folder.join(LEFTOVER));
     if let Some(ended) = cut_short {
         return Ok(ended);
     }
@@ -273,9 +283,119 @@ fn signal(_: u32, _: bool, child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Stops the agent of a run that outlived the Captain which started it, as after a crash or a forced update.
+/// Two agents must never work in one copy with one conversation. Says whether there was one to stop.
+pub fn stop_leftover(run_folder: &Path) -> bool {
+    let note = run_folder.join(LEFTOVER);
+    let Ok(text) = std::fs::read_to_string(&note) else { return false };
+    // The credential of a run that is over is of no use lying around.
+    let _ = std::fs::remove_file(run_folder.join("captain-mcp.json"));
+    let mut parts = text.split_whitespace();
+    let found = match (parts.next().and_then(|p| p.parse::<u32>().ok()), parts.next()) {
+        (Some(group), Some(conversation)) if group > 1 => {
+            // Without an age nothing started by the agent can be told from a stranger, so only the agent itself is stopped.
+            let age = note.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |age| age.as_secs());
+            stop_group(group, conversation, age)
+        }
+        _ => false,
+    };
+    let _ = std::fs::remove_file(note);
+    found
+}
+
+#[cfg(unix)]
+fn stop_group(group: u32, conversation: &str, age: u64) -> bool {
+    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,pgid=,etime=,command="]).output() else { return false };
+    if !ours(&String::from_utf8_lossy(&out.stdout), group, conversation, age) {
+        return false;
+    }
+    let kill = |signal| unsafe { libc::kill(-(group as i32), signal) };
+    // SAFETY: plain system calls. They fail harmlessly when the group is already gone.
+    kill(libc::SIGTERM);
+    let patience = Instant::now();
+    while kill(0) == 0 && patience.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    kill(libc::SIGKILL);
+    true
+}
+
+#[cfg(not(unix))]
+fn stop_group(_: u32, _: &str, _: u64) -> bool {
+    false
+}
+
+/// Whether the process group in this list of `pid pgid elapsed command` lines is still the agent we started.
+/// A number is given to a new process only when no group uses it. So if the first process is alive it must
+/// carry our conversation. If it is gone, what is left in its group are commands it started, and those are
+/// younger than our note of it. After a restart of the computer or a long time the number can belong to a
+/// stranger's group, which is older than the note or began long after it, and is left alone.
+#[cfg(any(unix, test))]
+fn ours(processes: &str, group: u32, conversation: &str, note_age: u64) -> bool {
+    let rows: Vec<(u32, u32, Option<u64>, &str)> = processes
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (pid, pgid, elapsed) = (parts.next()?, parts.next()?, parts.next()?);
+            // The numbers before the command cannot hold a conversation's name, so the whole line serves as the command.
+            Some((pid.parse().ok()?, pgid.parse().ok()?, seconds(elapsed), line))
+        })
+        .collect();
+    match rows.iter().find(|(pid, ..)| *pid == group) {
+        Some((_, pgid, _, command)) => *pgid == group && command.contains(conversation),
+        None => {
+            let mut left = rows.iter().filter(|(_, pgid, ..)| *pgid == group).peekable();
+            // A few seconds pass between starting the agent and noting it.
+            left.peek().is_some() && left.all(|(_, _, elapsed, _)| elapsed.is_some_and(|e| e <= note_age + 5))
+        }
+    }
+}
+
+/// The seconds in `[[days-]hours:]minutes:seconds`, which is how `ps` gives the time since a process began.
+#[cfg(any(unix, test))]
+fn seconds(elapsed: &str) -> Option<u64> {
+    let (days, clock) = elapsed.split_once('-').unwrap_or(("0", elapsed));
+    let mut total = 0;
+    for part in clock.split(':') {
+        total = total * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(days.parse::<u64>().ok()? * 86_400 + total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_agent_is_stopped_after_a_crash() {
+        let list = "  1     1 12-03:04:05 /sbin/launchd\n  700   700    10:00 node claude -p --resume abc-123\n  701   700    00:30 sleep 60\n  800   800 01:00:00 vim notes\n  901   900    05:00 cargo build\n  902   900    00:07 sleep 5\n";
+        assert!(ours(list, 700, "abc-123", 600));
+        // The number now belongs to another program.
+        assert!(!ours(list, 800, "abc-123", 600));
+        assert!(!ours(list, 701, "abc-123", 600));
+        // Nothing is left.
+        assert!(!ours(list, 600, "abc-123", 600));
+        // The agent is gone, and commands it started are still there.
+        assert!(ours(list, 900, "abc-123", 600));
+        // They began before the agent did, as after the computer was started again: a stranger's.
+        assert!(!ours(list, 900, "abc-123", 120));
+        assert_eq!(seconds("12-03:04:05"), Some(12 * 86_400 + 3 * 3600 + 4 * 60 + 5));
+        assert_eq!(seconds("00:07"), Some(7));
+        assert_eq!(seconds("soon"), None);
+    }
+
+    #[test]
+    fn a_conversation_that_is_gone_is_told_apart() {
+        assert_eq!(story(&[], false), Ended::Failed("last words".into()));
+        let lost = "No conversation found with session ID: abc";
+        let mut gone = Story::default();
+        gone.hear(&json!({ "type": "system", "subtype": "init" }));
+        assert_eq!(gone.ending(false, lost.into()), Ended::Lost(lost.into()));
+        // An agent that only quotes the words has not lost anything.
+        let mut quoting = Story::default();
+        quoting.hear(&json!({ "type": "result", "is_error": true, "result": "It printed: No conversation found" }));
+        assert_eq!(quoting.ending(false, lost.into()), Ended::Failed("It printed: No conversation found".into()));
+    }
 
     fn story(lines: &[Value], clean: bool) -> Ended {
         let mut story = Story::default();

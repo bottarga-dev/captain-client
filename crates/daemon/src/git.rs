@@ -65,6 +65,20 @@ pub fn prepare(repo: &Path, folder: &Path, local_branch: &str, issue: &str, defa
     Ok(found)
 }
 
+/// Makes the copy of a run again after it was removed, at the same place, so that its conversation can go on there.
+/// It starts from the run's own branch if the repo still has it, which keeps commits that were never pushed.
+/// Says what it started from.
+pub fn restore(repo: &Path, folder: &Path, local_branch: &str, issue: &str, default_branch: Option<&str>) -> Result<&'static str> {
+    let _ = git(repo, &["worktree", "prune"]);
+    if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{local_branch}")]).is_err() {
+        let earlier = prepare(repo, folder, local_branch, issue, default_branch.ok_or("Its repo is no longer linked to the team")?)?;
+        return Ok(if earlier { "the work you pushed" } else { "the default branch, because nothing was pushed" });
+    }
+    std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(|e| e.to_string())?;
+    git(repo, &["worktree", "add", "--quiet", folder.to_str().ok_or("The folder name is not plain text")?, local_branch])?;
+    Ok("your last commit")
+}
+
 /// A copy of the repo at one commit of a pull request, for a reviewer to read. Nothing is committed in it.
 pub fn review_copy(repo: &Path, folder: &Path, branch: &str, head: &str) -> Result<()> {
     // Both come from Captain and end up in a command, so they must look like what they are.

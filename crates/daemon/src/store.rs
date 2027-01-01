@@ -21,6 +21,42 @@ pub struct Config {
     /// GitHub's program, which merges approved pull requests. Empty means `gh`.
     #[serde(default)]
     pub gh: Option<String>,
+    /// Another agent program that works on issues in place of Claude Code. It runs in a terminal of its own,
+    /// and Captain reads its screen. Normally empty.
+    #[serde(default)]
+    pub agent: Option<Agent>,
+}
+
+/// An agent program with no output a program can read. Captain starts it in a terminal and tells from the
+/// words on its screen whether it waits for input, works, or cannot go on.
+///
+/// In `args`, `resume` and `env`, `{prompt}` stands for what the agent is told, `{url}` for the address of
+/// Captain's tools (MCP over HTTP) and `{mcp_config}` for a file that names them the way Claude Code reads it.
+/// The credential for those tools is never put in an argument, where other programs could read it: the agent
+/// gets it in the environment as `CAPTAIN_TOKEN`, to send as a bearer token.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    /// What the program is called, as the team sees it on this computer's row.
+    pub name: String,
+    pub program: String,
+    pub args: Vec<String>,
+    /// The arguments for a later turn of the same issue, if the program can go on with its last conversation in
+    /// the folder it is started in. Empty means every turn starts anew and is told the whole issue again.
+    pub resume: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Words on the screen when the program waits for input. With none, a still screen is enough.
+    pub ready: Vec<String>,
+    /// Words on the screen while it works. It is never taken as waiting while one of these shows.
+    pub busy: Vec<String>,
+    /// Words that mean the subscription's limit is reached.
+    pub limit: Vec<String>,
+    /// Words that mean its owner has to sign in or fix the account.
+    pub sign_in: Vec<String>,
+    /// Words that mean it asks for a permission that nobody is there to give.
+    pub asks: Vec<String>,
+    /// How many seconds the screen must stay as it is before the program counts as waiting. Zero means five.
+    pub quiet: u64,
 }
 
 impl Config {
@@ -78,7 +114,22 @@ pub struct Run {
     #[serde(default)]
     pub note_seen: i64,
     pub nudged: bool,
+    /// It asked a person something and no process runs for it. Its worker is free until the answer comes.
+    #[serde(default)]
+    pub asking: bool,
     pub since: i64,
+    /// Turns of the conversation that ended by themselves.
+    #[serde(default)]
+    pub turns: u32,
+    /// An agent is in the middle of a turn. Still set at the start means Captain died without stopping it.
+    #[serde(default)]
+    pub running: bool,
+    /// The last turn was cut short, by a stop or by a crash, so the agent must be told when it goes on.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// How often in a row Captain died in the middle of a turn of this run.
+    #[serde(default)]
+    pub crashes: u32,
 }
 
 #[derive(Debug, Clone)]

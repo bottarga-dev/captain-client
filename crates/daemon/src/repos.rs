@@ -146,6 +146,20 @@ mod tests {
         // A copy for a run can be made from it, as for a repo the person chose.
         assert!(!crate::git::prepare(&place, &workspace.join("work/acme-web/GAL-1-abcdef"), "captain-local/GAL-1-abcdef", "GAL-1", "main").unwrap());
         assert!(workspace.join("work/acme-web/GAL-1-abcdef/a.txt").is_file());
+        // Work that was pushed from the copy is on GitHub, so the copy goes. Work that was only committed stays.
+        let copy = workspace.join("work/acme-web/GAL-1-abcdef");
+        let commit = |text: &str| {
+            std::fs::write(copy.join("a.txt"), text).unwrap();
+            run(&copy, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-am", text]);
+        };
+        commit("b");
+        run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
+        commit("c");
+        let look = || crate::git::clean_up(&copy, &crate::git::refresh(&place, Some("main")).unwrap()).unwrap();
+        assert_eq!(look().as_deref(), Some("1 commit was not pushed to GitHub"));
+        run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
+        assert_eq!(look(), None);
+        assert!(!copy.exists());
 
         let refused = reach("acme/secret", "gh").unwrap_err();
         assert!(refused.contains("acme/secret") && refused.contains("gh auth login"), "{refused}");
