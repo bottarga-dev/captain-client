@@ -5,6 +5,7 @@ pub mod api;
 pub mod check;
 pub mod claude;
 pub mod engine;
+pub mod fence;
 pub mod git;
 pub mod merge;
 pub mod release;

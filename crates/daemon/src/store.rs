@@ -21,6 +21,10 @@ pub struct Config {
     /// GitHub's program, which merges approved pull requests. Empty means `gh`.
     #[serde(default)]
     pub gh: Option<String>,
+    /// More folders that runs may write in, such as a tool's cache that Captain does not know.
+    pub writable: Vec<PathBuf>,
+    /// Runs are fenced in by the operating system. Set this to start them without the fence.
+    pub no_fence: bool,
     /// Another agent program that works on issues in place of Claude Code. It runs in a terminal of its own,
     /// and Captain reads its screen. Normally empty.
     #[serde(default)]
@@ -63,6 +67,10 @@ impl Config {
     /// The working folder: the one the person chose, or `Captain` in their home folder.
     pub fn workspace(&self) -> PathBuf {
         self.folder.clone().or_else(|| std::env::home_dir().map(|home| home.join("Captain"))).unwrap_or_else(|| PathBuf::from("Captain"))
+    }
+    /// What a run's fence opens besides the usual folders, or nothing if runs start without a fence.
+    pub fn fence(&self) -> Option<Vec<PathBuf>> {
+        (!self.no_fence).then(|| self.writable.clone())
     }
 }
 
@@ -185,11 +193,15 @@ impl Home {
     }
 }
 
-fn make_private_folder(folder: &Path) -> Result<()> {
+pub(crate) fn make_private_folder(folder: &Path) -> Result<()> {
     fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // The check before a hand-in opens these folders from inside the fence, where nothing about them can be changed.
+        if fs::metadata(folder).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o700) {
+            return Ok(());
+        }
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -208,7 +220,9 @@ pub fn write<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let text = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let draft = path.with_extension("draft");
     let mut options = File::options();
-    options.write(true).create(true).truncate(true);
+    // Always a new file: a run can write in some of these folders, and a link it left there must not be followed.
+    let _ = fs::remove_file(&draft);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options

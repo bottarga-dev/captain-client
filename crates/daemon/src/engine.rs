@@ -32,6 +32,9 @@ pub struct Status {
     pub problem: Option<String>,
     /// Copies of a repo that hold work which is not on GitHub.
     pub kept: Vec<String>,
+    /// Why runs are not fenced in by the operating system, if they are not.
+    #[serde(default)]
+    pub unfenced: Option<String>,
     /// Tokens the Claude subscription used lately, on this computer, in and outside Captain.
     #[serde(default)]
     pub usage: Usage,
@@ -726,6 +729,7 @@ impl Engine {
         let events = self.events.clone();
         let (program, use_api_key) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key);
         let limit = self.limit.min(Duration::from_secs(if tools == "captain" { 10 } else { 25 } * 60));
+        let fence = self.config.fence();
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -739,6 +743,7 @@ impl Engine {
                 resume: false,
                 prompt: &prompt,
                 limit,
+                fence: fence.as_deref(),
                 settings: None,
             };
             let how = claude::run(&job, &stopper, |words| {
@@ -918,6 +923,14 @@ impl Engine {
                 return;
             }
         };
+        // The check runs inside the fence like all the agent starts, and keeps its count in this one folder of Captain's.
+        let checks = match check::open_folder(&self.home, &run.team, &run.issue) {
+            Ok(folder) => folder,
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
         // Saved before the agent starts, so that a Captain which dies now knows at its next start that a turn was under way.
         self.runs[at].started = true;
         self.runs[at].asking = false;
@@ -928,6 +941,10 @@ impl Engine {
         self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
+        let fence = self.config.fence().map(|mut more| {
+            more.push(checks);
+            more
+        });
         // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
         let agent = self.config.agent.clone().filter(|a| !a.program.is_empty());
         std::thread::spawn(move || {
@@ -943,6 +960,7 @@ impl Engine {
                 resume: run.started,
                 prompt: &prompt,
                 limit,
+                fence: fence.as_deref(),
                 settings: Some(&settings),
             };
             let tell = |words| {
@@ -986,7 +1004,7 @@ impl Engine {
                 if handed_over && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
-                } else if let Some(why) = self.home.run_folder(session).ok().and_then(|folder| std::fs::read_to_string(check::gave_up_file(&folder)).ok()) {
+                } else if let Ok(why) = std::fs::read_to_string(check::gave_up_file(&check::folder(&self.home, &self.runs[at].team, &issue))) {
                     // The check before the hand-in gave the issue back itself, after the last failed try.
                     self.watcher.notice(Notice::Failed { issue, title, why });
                 }
@@ -1067,6 +1085,7 @@ impl Engine {
         {
             check::compare(&tally, attempts);
         }
+        check::close_folder(&self.home, &run.team, &run.issue);
         if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch, &run.issue).unwrap_or(false) {
             self.kept.push(run.folder.display().to_string());
         }
@@ -1144,6 +1163,7 @@ impl Engine {
             paused_until: self.paused_until,
             problem: self.problem.clone(),
             kept: self.kept.clone(),
+            unfenced: if self.config.no_fence { Some("it is switched off in Captain's configuration".into()) } else { crate::fence::missing() },
             needs: self.teams.iter().filter(|t| !t.removed).filter_map(|t| t.told.as_ref()).map(HashSet::len).sum(),
             usage: self.used.1,
             at: self.shown.at,

@@ -4,7 +4,7 @@ use crate::{Result, now};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +29,19 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// The folders the person lets runs write in besides the usual ones. Nothing at all if the person switched the fence off.
+    pub fence: Option<&'a [PathBuf]>,
     /// More settings for Claude Code, such as the check before a hand-in.
     pub settings: Option<&'a Value>,
+}
+
+impl Job<'_> {
+    /// Where this run may write, or nothing if it starts without a fence: the person switched it off, or the
+    /// computer has none, which `fence::missing` tells the person. A fence that fails for any other reason
+    /// must stop the run, not let it start without.
+    pub(crate) fn writable(&self) -> Option<Vec<PathBuf>> {
+        self.fence.filter(|_| crate::fence::missing().is_none()).map(|more| crate::fence::writable(self.folder, more))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,7 +181,10 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         &connection,
         &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
-    let mut command = Command::new(job.program);
+    let mut command = match job.writable() {
+        Some(writable) => crate::fence::command(job.program, &writable).map_err(|e| format!("Claude Code did not start: {e}"))?,
+        None => Command::new(job.program),
+    };
     if let Some(settings) = job.settings {
         let file = job.run_folder.join("claude-settings.json");
         crate::store::write(&file, settings)?;

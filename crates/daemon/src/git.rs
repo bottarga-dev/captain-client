@@ -4,8 +4,16 @@ use crate::Result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Git as the daemon runs it, outside the fence. Runs can write in the repo and in their copies, so a hook or a
+/// setting found there may be theirs, and must not start a program here. What is given with `-c` wins over both.
+pub(crate) fn command() -> Command {
+    let mut command = Command::new("git");
+    command.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+    command
+}
+
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = command()
         .arg("-C")
         .arg(folder)
         .args(args)

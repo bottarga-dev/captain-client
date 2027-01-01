@@ -3,7 +3,7 @@
 
 use crate::Result;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// How this computer reaches a repo on GitHub. Found by asking, in this order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,7 +32,7 @@ fn address(name: &str, way: Way) -> String {
 }
 
 fn git(folder: Option<&Path>, way: Way, gh: &str, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = crate::git::command();
     if let Some(folder) = folder {
         command.arg("-C").arg(folder);
     }
@@ -110,6 +110,7 @@ pub fn ensure(workspace: &Path, name: &str, way: Way, gh: &str) -> Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn only_plain_names_reach_git() {

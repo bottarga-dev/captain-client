@@ -20,6 +20,28 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### The fence
+
+Every run, also captain, reviewer and release runs and [other agent programs](#other-agent-programs), is fenced in by the operating system. Whatever the run starts, a shell script, a Python or Node program, a Makefile, a script written first and started later, can write, delete and rename files only in:
+
+- the issue's own copy of the repo, and the repo it was made from, where the copy's commits are kept
+- the folders for temporary files (`/tmp`, `$TMPDIR`) and `/dev`
+- Claude Code's own folders (`~/.claude`, `~/.claude.json`) and, on a Mac, your keychain, where Claude Code keeps its sign-in
+- the folders build tools keep their downloads in, such as `~/.cargo`, `~/.npm`, `~/.cache`, `~/Library/Caches`, `~/.gradle`, `~/.m2` and `~/go`
+
+Everywhere else a write fails with "Operation not permitted": your home folder, your other repos, the copies of other issues, Captain's own folder (but for the one folder in it where the [tests before review](#tests-before-review) of this issue keep their count). Reading, starting programs and the network are not fenced, so `git push`, `gh` and builds work as before.
+
+On a Mac the run is started through `sandbox-exec`. On Linux it gets Landlock rules, which need Linux 5.19 or newer and no extra program. `captain run` says so if this computer cannot fence runs in, and then starts them without. The list of folders is `writable` in `crates/daemon/src/fence.rs`.
+
+Four things to know:
+
+- A Mac puts no fence inside a fence. A tool that makes its own, such as `swift build`, Bazel or a browser started by a test, must be told to go without (`swift build --disable-sandbox`, `--no-sandbox`), or it fails with `sandbox_apply: Operation not permitted`.
+- `sudo` does not work inside the fence on either system.
+- The fence is about files. It does not stop a force push or a merge, which happen on GitHub: protect the default branch there with a branch rule.
+- The run can write in the repo its copy was made from, and the daemon's own git works there outside the fence. That git runs no hooks and no `core.fsmonitor`, so a script left there does not start. It does follow the repo's other settings, because your sign-in and Git LFS can depend on them. A run that sets a filter, `core.sshCommand` or `credential.helper` in the repo's git settings could still have the daemon start a program without the fence.
+
+If a tool needs a folder that is not on the list, add it to `~/.captain/config.json` as `"writable": ["/a/folder"]`, with its full path. `"no_fence": true` starts runs without the fence.
+
 ### Tests before review
 
 A repo can say how it is tested, in a file named `.captain.json` at its top:
@@ -68,6 +90,7 @@ Issues can go to another agent program in place of Claude Code. Such programs pr
 - The credential for Captain's tools is in the program's environment as `CAPTAIN_TOKEN`, to send as a bearer token. It is never put in an argument, where other programs on the computer could read it.
 - A turn is over when the screen shows one of the `ready` words, none of the `busy` words, and has not changed for `quiet` seconds. `limit`, `sign_in` and `asks` end the turn the way the same trouble does with Claude Code. Words the program only shows back from the issue do not count.
 - `resume` holds the arguments for a later turn of the same issue. Leave it out and every turn starts anew and is told the whole issue again.
+- The program runs inside [the fence](#the-fence). The folder it keeps its own files in is not on the fence's list, so add it, such as `"writable": ["/Users/you/.codex"]` beside `agent`. On a Mac a program that fences in its own commands must be told not to, since a Mac puts no fence inside a fence.
 - What is on the screen stays on this computer, in the run's `screen.log`. Captain hears only "Starting" and "Working".
 
 The example above ran an issue to the end with Codex 0.180.0 on a Mac, on 1 January 2027: Codex changed a file, committed, pushed and called `finish_issue`. Each setting is there because the run stopped without it:
@@ -115,7 +138,7 @@ The app is not signed with an Apple Developer account yet, so the first time, ri
 
 ## Test it
 
-`cargo test --workspace` runs the unit tests. `scripts/check-app.sh` checks that the menu bar app still compiles for a Mac, from any computer.
+`cargo test --workspace` runs the unit tests, and starts real programs inside the fence to see that a delete outside a run's copy fails. `cargo test -p captain-daemon --test fence -- --ignored` does the same with the real Claude Code, signed in as you are. `scripts/check-app.sh` checks that the menu bar app still compiles for a Mac, from any computer.
 
 `tests/daemon.test.js` runs the real program against the real Captain server, a real git repo and a stand-in for Claude Code. It needs a checkout of the captain repo with `npm ci` and `npm run build:web` done in it:
 

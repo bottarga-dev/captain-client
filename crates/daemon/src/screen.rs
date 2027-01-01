@@ -129,8 +129,11 @@ pub fn run(job: &Job, agent: &Agent, stopper: &Stopper, mut progress: impl FnMut
     }
     // Set when Captain itself was started from inside Claude Code.
     command.env_remove("CLAUDECODE");
-    let mut child = pair.slave.spawn_command(command).map_err(|e| format!("{name} did not start: {e}"))?;
-    drop(pair.slave);
+    let started = match job.writable() {
+        Some(writable) => crate::fence::spawn_in_terminal(pair.slave, command, &writable),
+        None => pair.slave.spawn_command(command).map_err(|e| e.to_string()),
+    };
+    let mut child = started.map_err(|e| format!("{name} did not start: {e}"))?;
     // The program leads the session of its terminal, so its number is also its group's, as for Claude Code.
     let group = child.process_id().unwrap_or(0);
     let program_name = std::path::Path::new(&agent.program).file_name().map_or_else(|| agent.program.clone(), |n| n.to_string_lossy().into_owned());
@@ -311,7 +314,7 @@ mod tests {
 
     #[cfg(unix)]
     fn turn(agent: &Agent, root: &std::path::Path, prompt: &str, resume: bool) -> (Ended, Vec<String>) {
-        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), settings: None };
+        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), fence: None, settings: None };
         let mut said = Vec::new();
         let ended = run(&job, agent, &Stopper::default(), |words| said.push(words)).unwrap();
         (ended, said)

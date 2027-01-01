@@ -70,9 +70,38 @@ fn parse(text: &str) -> Result<Option<Tests>> {
     }))
 }
 
+/// Where the check of one issue keeps its files. The check is started by the agent's own program and so runs inside
+/// the fence, which opens this one folder of Captain's for it.
+pub fn folder(home: &Home, team: &str, issue: &str) -> PathBuf {
+    home.file("tests").join(format!("{team}-{issue}"))
+}
+
+/// Makes the folder before a turn starts, because the fence only opens what is there.
+pub fn open_folder(home: &Home, team: &str, issue: &str) -> Result<PathBuf> {
+    let folder = folder(home, team, issue);
+    crate::store::make_private_folder(&folder)?;
+    // From an earlier run of the issue, if Captain was stopped before it could tell the person.
+    let _ = std::fs::remove_file(gave_up_file(&folder));
+    Ok(folder)
+}
+
+/// Removes what a run that is over left of its checks. Only the count stays, if there is one.
+pub fn close_folder(home: &Home, team: &str, issue: &str) {
+    let folder = folder(home, team, issue);
+    let _ = std::fs::remove_file(gave_up_file(&folder));
+    let _ = std::fs::remove_file(log_file(&folder));
+    // Goes only if it is empty.
+    let _ = std::fs::remove_dir(folder);
+}
+
 /// Where the failed tries of one issue are counted. It is a file, so a restart does not start the count again.
 pub fn tally(home: &Home, team: &str, issue: &str) -> PathBuf {
-    home.file("tests").join(format!("{team}-{issue}.json"))
+    folder(home, team, issue).join("tally.json")
+}
+
+/// What the tests printed last.
+fn log_file(folder: &Path) -> PathBuf {
+    folder.join("tests.log")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -96,8 +125,8 @@ pub fn compare(tally: &Path, attempts: i64) {
 }
 
 /// Where the hand-in of a run says why it gave up, for the notification.
-pub fn gave_up_file(run_folder: &Path) -> PathBuf {
-    run_folder.join("gave-up")
+pub fn gave_up_file(folder: &Path) -> PathBuf {
+    folder.join("gave-up")
 }
 
 /// The settings that make Claude Code ask this program before the agent's finish_issue goes through.
@@ -291,9 +320,9 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
     let connection = home.config()?.teams.into_iter().find(|c| c.team() == run.team).ok_or("This computer is no longer connected to the team")?;
     let client = Client::new(connection);
     let say = |kind: &str, body: String| client.call("log_activity", json!({ "session": session, "type": kind, "body": body }), None);
-    let run_folder = home.run_folder(session)?;
+    let folder = folder(home, &run.team, &run.issue);
     let tally = tally(home, &run.team, &run.issue);
-    let verdict = judge(&run, &tally, &run_folder.join("tests.log"))?;
+    let verdict = judge(&run, &tally, &log_file(&folder))?;
     let (command, cap) = if let Some(Plan::Run(tests)) = &run.plan { (tests.command.as_str(), tests.attempts) } else { ("", ATTEMPTS) };
     Ok(match verdict {
         Verdict::Skipped => {
@@ -332,7 +361,7 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
             if released.is_ok() {
                 // Captain has now counted this as well.
                 compare(&tally, run.attempts + 1);
-                let _ = std::fs::write(gave_up_file(&run_folder), &why);
+                let _ = std::fs::write(gave_up_file(&folder), &why);
             }
             // Refuses the call and ends the agent's turn.
             println!("{}", json!({ "continue": false, "stopReason": why, "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": format!("{why}. The issue was given back for a person to look at. Stop here.") } }));

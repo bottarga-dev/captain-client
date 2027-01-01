@@ -118,6 +118,7 @@ fn describe(status: &Status) -> Vec<String> {
         lines.push(format!("Claude used {} tokens in the last five hours, {} this week", usage::short(status.usage.five_hours), usage::short(status.usage.week)));
     }
     lines.extend(status.problem.iter().cloned());
+    lines.extend(status.unfenced.iter().map(|why| format!("Agents are not fenced in, so nothing but their own care keeps them out of your other files: {why}")));
     if !status.kept.is_empty() {
         lines.push(format!("Copies with work that is not on GitHub, yours to check and delete:\n  {}", status.kept.join("\n  ")));
     }
