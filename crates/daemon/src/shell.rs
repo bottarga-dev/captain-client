@@ -1,6 +1,8 @@
 //! Reads a shell command line the way a shell would split it, far enough to see which programs it starts and with what.
 //! It runs nothing. What it cannot work out it marks as unknown instead of guessing.
 
+use std::cell::Cell;
+
 /// One piece of a word.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
@@ -70,9 +72,14 @@ pub fn written(word: &Word) -> String {
         .collect()
 }
 
-pub fn parse(text: &str) -> Vec<Node> {
-    let tokens = Lexer { chars: text.chars().collect(), at: 0, tokens: vec![], waiting: vec![] }.run();
-    nodes(&tokens, &mut 0, false)
+/// How far the lexer may look ahead, all in all, before it gives up.
+const MOST_LOOKS: usize = 10_000_000;
+
+/// Nothing if the text takes too long to read.
+pub fn parse(text: &str) -> Option<Vec<Node>> {
+    let mut lexer = Lexer { chars: text.chars().collect(), at: 0, tokens: vec![], waiting: vec![], looked: Cell::new(0) };
+    lexer.run();
+    (lexer.looked.get() <= MOST_LOOKS).then(|| nodes(&lexer.tokens, &mut 0, false))
 }
 
 fn nodes(tokens: &[Token], at: &mut usize, inner: bool) -> Vec<Node> {
@@ -112,6 +119,8 @@ struct Lexer {
     tokens: Vec<Token>,
     /// `<<` documents whose text starts on the next line: the token to replace, the word that ends it, and whether tabs are stripped.
     waiting: Vec<(usize, String, bool)>,
+    /// How many characters were looked at ahead of time, to tell a sum from a group.
+    looked: Cell<usize>,
 }
 
 impl Lexer {
@@ -119,7 +128,7 @@ impl Lexer {
         self.chars.get(self.at + ahead).copied()
     }
 
-    fn run(mut self) -> Vec<Token> {
+    fn run(&mut self) {
         while let Some(c) = self.peek(0) {
             match c {
                 '\n' => {
@@ -171,7 +180,6 @@ impl Lexer {
                 }
             }
         }
-        self.tokens
     }
 
     fn redirect(&mut self) {
@@ -371,6 +379,10 @@ impl Lexer {
         let (mut at, mut depth, mut quote) = (start, 0, None);
         while let Some(c) = self.chars.get(at).copied() {
             at += 1;
+            self.looked.set(self.looked.get() + 1);
+            if self.looked.get() > MOST_LOOKS {
+                return None;
+            }
             match (quote, c) {
                 (_, '\\') => at += 1,
                 (None, '\'' | '"') => quote = Some(c),
@@ -392,7 +404,7 @@ impl Lexer {
     /// Reads the sum here. Its value is not worked out, but what it runs to get there is kept.
     fn sum(&mut self) -> Word {
         let end = self.arithmetic(self.at).unwrap_or(self.chars.len());
-        let mut inner = Lexer { chars: self.chars[self.at + 2..end.saturating_sub(2).max(self.at + 2)].to_vec(), at: 0, tokens: vec![], waiting: vec![] };
+        let mut inner = Lexer { chars: self.chars[self.at + 2..end.saturating_sub(2).max(self.at + 2)].to_vec(), at: 0, tokens: vec![], waiting: vec![], looked: self.looked.clone() };
         let mut word = vec![];
         while let Some(c) = inner.peek(0) {
             match c {
@@ -402,6 +414,7 @@ impl Lexer {
         }
         word.retain(|part| matches!(part, Part::Sub(..)));
         word.push(Part::Unknown);
+        self.looked = inner.looked;
         self.at = end;
         word
     }
@@ -568,6 +581,10 @@ fn text(word: &mut Word, more: impl ToString) {
 mod tests {
     use super::*;
 
+    fn parse(text: &str) -> Vec<Node> {
+        super::parse(text).unwrap()
+    }
+
     fn simple(node: &Node) -> Vec<String> {
         match node {
             Node::Simple(s) => s.words.iter().map(written).collect(),
@@ -623,5 +640,7 @@ mod tests {
         assert_eq!(expand("HEAD@{1}").unwrap(), ["HEAD@{1}"]);
         assert_eq!(expand("{}").unwrap(), ["{}"]);
         assert_eq!(expand("{a,b}{a,b}{a,b}{a,b}"), None);
+        // Far too many brackets to look through.
+        assert!(super::parse(&"(".repeat(500_000)).is_none());
     }
 }

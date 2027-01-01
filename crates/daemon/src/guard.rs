@@ -411,8 +411,12 @@ impl Guard {
         if self.late() {
             return None;
         }
+        let Some(nodes) = shell::parse(text) else {
+            self.spent.set(true);
+            return None;
+        };
         scope.depth += 1;
-        let found = self.walk(&shell::parse(text), scope);
+        let found = self.walk(&nodes, scope);
         scope.depth -= 1;
         found
     }
@@ -615,7 +619,7 @@ impl Guard {
         if inner.trim_start().starts_with("mktemp") {
             return Some(("/tmp/captain-mktemp".into(), true));
         }
-        let nodes = shell::parse(inner);
+        let nodes = shell::parse(inner)?;
         let [Node::Simple(simple)] = nodes.as_slice() else { return None };
         let text = self.output(simple, scope)?;
         let known = !text.contains("${");
