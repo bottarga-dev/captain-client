@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
 
 const here = process.cwd(), server = process.env.CAPTAIN_SERVER && resolve(process.env.CAPTAIN_SERVER);
-const fakeClaude = resolve("tests/fake-claude.js");
+const fakeClaude = resolve("tests/fake-claude.js"), fakeScreenAgent = resolve("tests/fake-screen-agent.js");
 // The Worker's own test helper starts it, and expects to run from inside the captain checkout.
 if (server) process.chdir(server);
 const { SITE, signIn } = server ? await import(pathToFileURL(join(server, "tests/site.js")).href) : {};
@@ -230,6 +230,50 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await until("the machine notices", () => heard.includes("no longer connected to the team"));
   await stop();
 }, { timeout: 300_000 });
+
+test("an agent program that only draws a screen works on an issue", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  const own = join(box, "screen"), remotes = join(own, "remotes"), bare = join(remotes, "acme", "web.git"), seed = join(own, "seed"), screenHome = join(own, "home");
+  git("init", "-q", "--bare", "-b", "main", bare);
+  git("clone", "-q", bare, seed);
+  writeFileSync(join(seed, "readme.md"), "hello");
+  git("-C", seed, "add", "-A");
+  git("-C", seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
+  git("-C", seed, "push", "-q", "origin", "HEAD:main");
+
+  const ada = await signIn("screener");
+  const { slug } = (await ada.send("/api/teams", { name: "Screens", issue_key: "SC" })).data;
+  const call = (op, input) => ada.call(slug, op, input);
+  await call("link_repo", { id: 1 });
+  await call("create_project", { name: "P", repos: [1] });
+  const { token, agent } = await call("create_machine", { name: "terminal" });
+  const screenEnv = { ...env, CAPTAIN_HOME: screenHome, CAPTAIN_GIT_BASE: `file://${remotes}` };
+  mkdirSync(screenHome);
+  execFileSync(program, ["connect", SITE], { env: screenEnv, input: token, encoding: "utf8" });
+  execFileSync(program, ["folder", join(own, "work folder")], { env: screenEnv, encoding: "utf8" });
+  const config = join(screenHome, "config.json");
+  // No Claude Code here at all: the issue can only be done by the program in the terminal.
+  const described = { name: "Stand-in", program: fakeScreenAgent, args: ["--tools={url}"], ready: ["ready>"], busy: ["esc to interrupt"], limit: ["usage limit"], quiet: 1 };
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: join(own, "no-claude-here"), agent: described }));
+
+  // The issue talks about a usage limit. The program shows it back on its screen, and that is not a limit.
+  const issue = (await call("save_issue", { title: "Warn near the usage limit", status: "todo" })).number;
+  let said = "";
+  const running = spawn(program, ["run"], { env: screenEnv });
+  for (const s of [running.stdout, running.stderr]) s.on("data", (d) => (said += d));
+  try {
+    for (let i = 0; (await call("get_issue", { issue })).status !== "in_review"; i++) {
+      if (i > 150) throw new Error(`The issue did not reach review\n${said}`);
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.equal(git("-C", bare, "show", `captain/SC-${issue}:work.txt`), "screen: Warn near the usage limit");
+    const machine = (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
+    assert.equal(machine.paused_until ?? 0, 0);
+    assert.equal(machine.tool, "Stand-in");
+  } finally {
+    await new Promise((done) => { running.on("exit", done); running.kill("SIGTERM"); });
+  }
+}, { timeout: 120_000 });
 
 test("a computer connects by signing in on the website, with nothing to paste", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
   execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
