@@ -32,6 +32,8 @@ fn main() {
         ["repo", "add", folder, "--name", name] => add_repo(folder, Some(name)),
         ["repo", "remove", name] => remove_repo(name),
         ["run"] => run(),
+        // Claude Code calls this before every tool of a run. It is not for people, so the help leaves it out.
+        ["guard", ..] => std::process::exit(captain_daemon::guard::main(&std::env::args().skip(2).collect::<Vec<_>>())),
         ["status"] => status(),
         _ => {
             print!("{HELP}");

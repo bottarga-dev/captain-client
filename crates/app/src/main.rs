@@ -130,6 +130,11 @@ pub fn quit(app: &AppHandle) {
 }
 
 fn main() {
+    // Claude Code calls this program before every tool of a run, to check it against the never-allow list. That is no reason to open a window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "guard") {
+        std::process::exit(captain_daemon::guard::main(&args[1..]));
+    }
     // Claude Code starts this program to check an agent's hand-in. That is no reason to open the app.
     if let Some(code) = captain_daemon::check::as_hook() {
         std::process::exit(code);

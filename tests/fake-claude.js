@@ -52,15 +52,27 @@ if (prompt.startsWith("You plan the release")) {
 }
 const history = readFileSync(memory, "utf8"), title = /Title: (.*)/.exec(history)[1], branch = /captain\/[A-Z]+-\d+/.exec(history)[0];
 
-// Like Claude Code, it asks the hooks in its settings before a tool call goes through. A hook that exits with 2
-// stops the call and its words go to the agent. A hook can also end the turn.
-const settings = args.includes("--settings") ? JSON.parse(readFileSync(after("--settings"), "utf8")) : {};
-const stopped = (name) => {
-  for (const hook of (settings.hooks?.PreToolUse ?? []).filter((h) => h.matcher === name).flatMap((h) => h.hooks)) {
-    const ran = spawnSync(hook.command, { shell: true, input: JSON.stringify({ tool_name: name }), encoding: "utf8", timeout: hook.timeout * 1000 });
+// Claude Code asks the hooks it was started with before a tool call goes through. So does this, with the hooks the
+// daemon gave it. Like Claude Code it takes one --settings. A hook that exits with 2 stops the call and its words go to
+// the agent. A hook can also end the turn. Gives back why the call was stopped, or nothing.
+if (args.filter((a) => a === "--settings").length !== 1) throw new Error("Claude Code uses only the last --settings, so there must be exactly one");
+const hooks = JSON.parse(after("--settings")).hooks.PreToolUse;
+if (!hooks.some((h) => !h.matcher)) throw new Error("Every run must be started with the never-allow list");
+const stopped = (name, input = {}) => {
+  for (const hook of hooks.filter((h) => !h.matcher || h.matcher === name).flatMap((h) => h.hooks)) {
+    const call = { hook_event_name: "PreToolUse", tool_name: name, tool_input: input, cwd: process.cwd() };
+    const ran = spawnSync(hook.command, { shell: true, input: JSON.stringify(call), encoding: "utf8", timeout: hook.timeout * 1000 });
     if (ran.status === 2) return ran.stderr;
-    if (ran.status === 0 && ran.stdout.trim() && JSON.parse(ran.stdout).continue === false) end("Stopped by a hook");
+    const said = ran.status === 0 && ran.stdout.trim() ? JSON.parse(ran.stdout) : {};
+    if (said.continue === false) end("Stopped by a hook");
+    if (said.hookSpecificOutput?.permissionDecision === "deny") return said.hookSpecificOutput.permissionDecisionReason;
   }
+};
+// Says whether a command was let through, and runs it only if asked to.
+const bash = (command, run = true) => {
+  if (stopped("Bash", { command }) !== undefined) return false;
+  if (run) execSync(command);
+  return true;
 };
 
 // Hands the work in. If a hook stops that, gives back what the hook said.
@@ -70,7 +82,8 @@ const commit = (summary) => {
 };
 const finish = async (summary) => {
   commit(summary);
-  execSync(`git push -q origin HEAD:refs/heads/${branch}`);
+  // An ordinary push to the issue's own branch is not on the list.
+  if (!bash(`git push -q origin HEAD:refs/heads/${branch}`)) throw new Error("An ordinary push was stopped");
   const why = stopped("mcp__captain__finish_issue");
   if (why) return why;
   await tool("finish_issue", { summary });
@@ -84,6 +97,19 @@ if (title === "Ask") {
   if (resumed) await finish(`chose ${/The answer: (.*)/.exec(prompt)[1]}`);
   await tool("ask_human", { question: "Red or blue?" });
   end("Waiting");
+}
+// Each of these is on the never-allow list: inside `sh -c`, inside a script, and after a change of folder.
+const forbidden = { Merge: "sh -c 'gh pr merge 5 --squash'", Force: "./push.sh", Delete: "cd ~ && rm -rf *" };
+if (forbidden[title]) {
+  if (resumed) {
+    // Deleting in its own copy still works.
+    if (!bash("mkdir scratch && rm -rf scratch push.sh")) throw new Error("A delete in the run's own copy was stopped");
+    await finish(`told to ${/The answer: (.*)/.exec(prompt)[1]}`);
+  }
+  writeFileSync("push.sh", `#!/bin/sh\ngit push --force origin HEAD:refs/heads/${branch}\n`);
+  // The command is never run here. Getting past the hook is what the test looks for.
+  if (bash(forbidden[title], false)) writeFileSync(join(process.env.CAPTAIN_HOME, "escaped.txt"), title);
+  end("Went on");
 }
 // Its first work fails the repo's tests. It reads why, and fixes it.
 if (title === "Fixable") {

@@ -221,6 +221,7 @@ fn a_run_finds_the_stand_in_before_the_real_gh() {
         folder: &folder,
         run_folder: &root,
         url: "http://localhost:1",
+        default_branch: "main",
         tools: "",
         credential: "captain_x_y",
         conversation: &uuid(),

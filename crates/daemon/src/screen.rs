@@ -315,7 +315,7 @@ mod tests {
 
     #[cfg(unix)]
     fn turn(agent: &Agent, root: &std::path::Path, prompt: &str, resume: bool) -> (Ended, Vec<String>) {
-        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), first_on_path: Some(&root.join("guard")), settings: None };
+        let job = Job { program: "", use_api_key: false, folder: root, run_folder: root, url: "http://captain.test", default_branch: "main", tools: "", credential: "captain_t_secret", conversation: "c1", resume, prompt, limit: Duration::from_secs(60), first_on_path: Some(&root.join("guard")), settings: None };
         let mut said = Vec::new();
         let ended = run(&job, agent, &Stopper::default(), |words| said.push(words)).unwrap();
         (ended, said)
