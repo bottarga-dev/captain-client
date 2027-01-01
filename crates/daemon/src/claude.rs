@@ -1,6 +1,6 @@
 //! Starts Claude Code on one issue and reads what it reports.
 
-use crate::usage::Window;
+use crate::usage::{Report, Window};
 use crate::{Result, now};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -30,6 +30,8 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// More settings for Claude Code, such as the check before a hand-in.
+    pub settings: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,7 +69,7 @@ pub enum Heard {
     /// A few words about what the agent is doing.
     Doing(String),
     /// How much of the subscription's limit is used.
-    Limits(Vec<Window>),
+    Limits(Report),
 }
 
 /// What the lines of one run add up to.
@@ -82,9 +84,19 @@ struct Story {
     limited: bool,
     /// How much of the subscription's limit is used, as last reported and not passed on yet.
     windows: Vec<Window>,
+    /// The windows the run has named so far, by its own model or a subagent's.
+    named: Vec<String>,
+    /// Whether the last report listed every window that counts for its model.
+    whole: bool,
 }
 
 impl Story {
+    /// What the last line told about the limit, once.
+    fn report(&mut self) -> Option<Report> {
+        let windows = std::mem::take(&mut self.windows);
+        (!windows.is_empty()).then(|| Report { windows, named: self.whole.then(|| self.named.clone()) })
+    }
+
     /// Takes in one line, and gives back a few words for the display if it says what the agent is doing.
     fn hear(&mut self, line: &Value) -> Option<String> {
         match line["type"].as_str()? {
@@ -110,6 +122,12 @@ impl Story {
                 self.limited = info["status"] == "rejected";
                 self.limit_until = info["resetsAt"].as_i64().map(|s| s * 1000);
                 self.windows = crate::usage::windows(info);
+                self.whole = info["unifiedWindows"].is_object();
+                for window in &self.windows {
+                    if !self.named.contains(&window.name) {
+                        self.named.push(window.name.clone());
+                    }
+                }
                 None
             }
             "result" => {
@@ -156,6 +174,7 @@ fn doing(tool: &str, input: &Value) -> String {
         "Grep" | "Glob" => "Searching the code".into(),
         "Bash" => input["description"].as_str().map_or("Running a command".into(), |d| d.chars().take(80).collect()),
         "WebSearch" | "WebFetch" => "Reading the web".into(),
+        "mcp__captain__finish_issue" => "Handing in the work".into(),
         t if t.starts_with("mcp__captain__") => "Reporting to Captain".into(),
         t => format!("Using {}", t.chars().take(40).collect::<String>()),
     }
@@ -180,6 +199,11 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Heard)) -> Res
         &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
     let mut command = Command::new(job.program);
+    if let Some(settings) = job.settings {
+        let file = job.run_folder.join("claude-settings.json");
+        crate::store::write(&file, settings)?;
+        command.arg("--settings").arg(file);
+    }
     command
         .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--permission-prompts", "none"])
         .args(["--strict-mcp-config", "--allowedTools", "mcp__captain", "--mcp-config"])
@@ -238,8 +262,8 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Heard)) -> Res
                 if let Some(words) = serde_json::from_slice(&line).ok().and_then(|line| story.hear(&line)) {
                     progress(Heard::Doing(words));
                 }
-                if !story.windows.is_empty() {
-                    progress(Heard::Limits(std::mem::take(&mut story.windows)));
+                if let Some(report) = story.report() {
+                    progress(Heard::Limits(report));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -443,7 +467,19 @@ mod tests {
     fn a_run_passes_on_how_much_of_the_limit_is_used() {
         let mut story = Story::default();
         story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "resetsAt": 1_798_790_400, "rateLimitType": "seven_day", "unifiedWindows": { "seven_day": { "utilization": 0.86, "resetsAt": 1_798_790_400, "status": "allowed" } } } }));
-        assert_eq!(story.windows, vec![Window { name: "seven_day".into(), share: 0.86, resets_at: 1_798_790_400_000 }]);
+        let week = Window { name: "seven_day".into(), share: 0.86, resets_at: 1_798_790_400_000 };
+        assert_eq!(story.report(), Some(Report { windows: vec![week], named: Some(vec!["seven_day".into()]) }));
+        // Passed on once.
+        assert_eq!(story.report(), None);
+        // What the run named stays named when a subagent on another model reports less.
+        let fable = json!({ "utilization": 0.9, "resetsAt": 1_798_790_400 });
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "unifiedWindows": { "seven_day": fable, "seven_day_overage_included": fable } } }));
+        story.report();
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "unifiedWindows": { "seven_day": fable } } }));
+        assert_eq!(story.report().unwrap().named, Some(vec!["seven_day".into(), "seven_day_overage_included".into()]));
+        // A line with one window does not say which others count.
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed_warning", "resetsAt": 1_798_790_400, "rateLimitType": "five_hour", "utilization": 0.9 } }));
+        assert_eq!(story.report().unwrap().named, None);
         assert!(!story.limited);
     }
 

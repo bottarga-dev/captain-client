@@ -18,11 +18,29 @@ You do not choose repos. Agents work in one folder, `~/Captain` unless you pick 
 
 To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries git's own sign-in for https, then the sign-in of GitHub's program `gh`, then an SSH key. If GitHub refuses a repo, nothing is fetched: the app and the Machines page say which repo was refused and to run `gh auth login`, Captain stops giving this computer issues of that repo (other computers still get them, and the issue is not counted as failed), and the daemon asks GitHub again every ten minutes. If you already have a checkout you want used instead, `captain repo add <folder>` still works.
 
+Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
+
+### Tests before review
+
+A repo can say how it is tested, in a file named `.captain.json` at its top:
+
+```
+{ "tests": { "command": "cargo test --workspace", "attempts": 3, "minutes": 15 } }
+```
+
+When an agent hands its work in, the daemon first runs that command in the agent's copy of the repo, in your login shell. If the tests pass, the work goes on to review. If they fail, or take longer than `minutes`, the hand-in is stopped and the same agent gets the output to fix the cause. After `attempts` failed tries (3 unless the file says otherwise) the agent is stopped and the issue goes back as failed, with the last output in its note, for a person to look at. Each result is written on the issue.
+
+- The file is read from the default branch on GitHub when the run starts. A version that an agent changed or deleted on its own branch does not count until a person has merged it.
+- Only work that is committed and pushed is tested, because that is what a reviewer gets. Otherwise the agent is told to commit and push first, which is no failed try. An issue that needed no change can be handed in without a branch.
+- The failed tries are counted in a file per issue on this computer, so stopping Captain does not start the count again, and neither does an issue that is given back for another reason, such as the subscription's limit. The count ends when the tests pass, or when a person lets agents try again.
+- A repo without the file, or without a command in it, is not tested, and the issue says so. A file that is there but damaged stops the hand-in, and the agent asks a person. Once it is mended on the default branch, the answer lets the agent go on.
+- Other agent programs (below) cannot be checked this way: only Claude Code asks before it hands in. Their issues say that the tests were not run.
+
 ### Near the subscription limit
 
 Claude Code tells in every run what share of the subscription's 5-hour and weekly limits is used. When a share reaches 85%, the daemon starts no new work, so that the agents already running can finish instead of all stopping at the limit. The app and the Machines page then say "Holding new work, near the limit" and when work goes on, which is when that limit resets. Choose another share with `captain hold <percent>` or in the app's Settings. Until a run has reported a share, for example with an older Claude Code, nothing is held.
 
- Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
+Some models, such as Fable, have a weekly limit of their own, and it holds work too. When you switch Claude Code to another model while nothing runs, no run can tell the daemon that this limit no longer counts: press "Check again now" in the app, or restart `captain run`, and work starts. What runs reported is forgotten when the daemon restarts, so work starts then until the first run reports a share again.
 
 ### Other agent programs
 

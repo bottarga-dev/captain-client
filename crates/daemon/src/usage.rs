@@ -36,6 +36,14 @@ pub struct Window {
     pub resets_at: i64,
 }
 
+/// What one `rate_limit_event` line of a run tells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Report {
+    pub windows: Vec<Window>,
+    /// Every window this run has named so far, when the line lists all that count for its model. None when it names only one.
+    pub named: Option<Vec<String>>,
+}
+
 /// Why no new work starts: a window is nearly used up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hold {
@@ -49,10 +57,24 @@ pub struct Hold {
 /// The windows in the `rate_limit_info` of one `rate_limit_event` line. Empty when it names no share, as older versions of Claude Code do.
 pub fn windows(info: &Value) -> Vec<Window> {
     let window = |name: &str, w: &Value| Some(Window { name: name.into(), share: w["utilization"].as_f64()?, resets_at: w["resetsAt"].as_i64()? * 1000 });
-    // Windows that count paid extra use are left out: Captain never uses it, and the plain window is the one that stops work.
-    let each = info["unifiedWindows"].as_object().into_iter().flatten().filter(|(name, _)| !name.contains("overage"));
+    // Paid extra use is left out. `seven_day_overage_included` is not that: runs on Fable report it with no paid use at all,
+    // and Claude Code names it as the limit that is near. It looks like Fable's own weekly limit, though that is not documented.
+    let each = info["unifiedWindows"].as_object().into_iter().flatten().filter(|(name, _)| *name != "overage");
     let found: Vec<Window> = each.filter_map(|(name, w)| window(name, w)).collect();
     if found.is_empty() { info["rateLimitType"].as_str().and_then(|name| window(name, info)).into_iter().collect() } else { found }
+}
+
+/// Takes in a run's report. The limits of one model count only while runs use that model, so those the run does not name
+/// are forgotten. A run's subagents can use another model than the run itself, so what the run named before still counts.
+pub fn learn(known: &mut Vec<Window>, report: Report) {
+    if let Some(named) = &report.named {
+        known.retain(|w| matches!(w.name.as_str(), "five_hour" | "seven_day") || named.contains(&w.name));
+    }
+    for window in report.windows {
+        known.retain(|w| w.name != window.name);
+        known.push(window);
+    }
+    known.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 /// Whether new work should wait: a window that has not started again is used to `at` percent or more.
@@ -65,6 +87,7 @@ pub fn hold(windows: &[Window], at: u32, now: i64) -> Option<Hold> {
     let window = match w.name.as_str() {
         "five_hour" => "5-hour limit".to_string(),
         "seven_day" => "weekly limit".to_string(),
+        "seven_day_overage_included" => "weekly Fable limit".to_string(),
         other => format!("{} limit", other.replace("seven_day_", "weekly ").replace('_', " ")),
     };
     Some(Hold { window, percent: percent(w), until: w.resets_at })
@@ -213,11 +236,42 @@ mod tests {
     }
 
     #[test]
+    fn the_weekly_limit_of_fable_holds_work_too() {
+        let now = 1_000_000;
+        let both = [window("seven_day", 0.72, now + 30 * HOUR), window("seven_day_overage_included", 0.86, now + 30 * HOUR)];
+        assert_eq!(hold(&both, 85, now), Some(Hold { window: "weekly Fable limit".into(), percent: 86, until: now + 30 * HOUR }));
+    }
+
+    #[test]
+    fn a_limit_of_one_model_is_forgotten_when_runs_use_another() {
+        let now = 1_000_000;
+        let (five, week, fable) = (window("five_hour", 0.3, now + HOUR), window("seven_day", 0.72, now + 30 * HOUR), window("seven_day_overage_included", 0.86, now + 30 * HOUR));
+        let names = |windows: &[&Window]| Some(windows.iter().map(|w| w.name.clone()).collect());
+        let mut known = vec![];
+        learn(&mut known, Report { windows: vec![five.clone(), week.clone(), fable.clone()], named: names(&[&five, &week, &fable]) });
+        assert!(hold(&known, 85, now).is_some());
+        // A subagent on another model does not name Fable's limit, but its run did before.
+        learn(&mut known, Report { windows: vec![week.clone()], named: names(&[&five, &week, &fable]) });
+        assert!(hold(&known, 85, now).is_some());
+        // A line with a single window says nothing about the others.
+        learn(&mut known, Report { windows: vec![five.clone()], named: None });
+        assert_eq!(known.len(), 3);
+        // A run on Opus never names it. What counts for every model stays known.
+        learn(&mut known, Report { windows: vec![week.clone()], named: names(&[&week]) });
+        assert_eq!(known, vec![five, week]);
+        assert_eq!(hold(&known, 85, now), None);
+    }
+
+    #[test]
     fn the_share_is_read_as_claude_code_reports_it() {
         // As Claude Code 2.1.358 writes it in every run.
         let info = serde_json::json!({ "status": "allowed", "resetsAt": 1_798_790_400, "rateLimitType": "seven_day", "overageStatus": "rejected", "isUsingOverage": false,
             "unifiedWindows": { "five_hour": { "utilization": 0.31, "resetsAt": 1_798_660_000, "status": "allowed" }, "seven_day": { "utilization": 0.57, "resetsAt": 1_798_790_400, "status": "allowed" }, "seven_day_overage_included": { "utilization": 0.64, "resetsAt": 1_798_790_400, "status": "allowed" } } });
-        assert_eq!(windows(&info), vec![window("five_hour", 0.31, 1_798_660_000_000), window("seven_day", 0.57, 1_798_790_400_000)]);
+        let all = vec![window("five_hour", 0.31, 1_798_660_000_000), window("seven_day", 0.57, 1_798_790_400_000), window("seven_day_overage_included", 0.64, 1_798_790_400_000)];
+        assert_eq!(windows(&info), all);
+        // Paid extra use is not a limit that stops work.
+        let paid = serde_json::json!({ "unifiedWindows": { "overage": { "utilization": 0.9, "resetsAt": 1_798_790_400 }, "seven_day": { "utilization": 0.57, "resetsAt": 1_798_790_400 } } });
+        assert_eq!(windows(&paid), vec![window("seven_day", 0.57, 1_798_790_400_000)]);
         // As the Agent SDK describes it: one window, named beside its share.
         let one = serde_json::json!({ "status": "allowed_warning", "resetsAt": 1_798_660_000, "rateLimitType": "five_hour", "utilization": 0.91 });
         assert_eq!(windows(&one), vec![window("five_hour", 0.91, 1_798_660_000_000)]);

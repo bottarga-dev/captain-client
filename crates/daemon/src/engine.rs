@@ -3,8 +3,8 @@
 use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Heard, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
-use crate::usage::{self, Hold, Usage, Window};
-use crate::{Result, git, merge, now, release, repos, uuid};
+use crate::usage::{self, Hold, Report, Usage, Window};
+use crate::{Result, check, git, merge, now, release, repos, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -92,7 +92,7 @@ pub enum Event {
     Wake(String),
     Doing { session: String, words: String },
     /// A run reported how much of the subscription's limit is used.
-    Limits(Vec<Window>),
+    Limits(Report),
     Ended { session: String, how: Ended },
     Merged { team: String, issue: String, outcome: merge::Outcome },
     Released { team: String, work: Value, outcome: std::result::Result<(), String> },
@@ -315,13 +315,7 @@ impl Engine {
                     active.doing = words;
                 }
             }
-            Event::Limits(windows) => {
-                for window in windows {
-                    self.windows.retain(|w| w.name != window.name);
-                    self.windows.push(window);
-                }
-                self.windows.sort_by(|a, b| a.name.cmp(&b.name));
-            }
+            Event::Limits(report) => usage::learn(&mut self.windows, report),
             Event::Ended { session, how } => self.ended(&session, how),
             Event::Merged { team, issue, outcome } => {
                 if let Some(t) = self.teams.iter().find(|t| t.connection.team() == team) {
@@ -662,8 +656,13 @@ impl Engine {
                 return;
             }
         };
+        let team = self.teams[i].connection.team().to_string();
+        let attempts = issue["attempts"].as_i64().unwrap_or(0);
+        check::compare(&check::tally(&self.home, &team, &id), attempts);
         self.runs.push(Run {
-            team: self.teams[i].connection.team().to_string(),
+            plan: None,
+            attempts,
+            team,
             title: text(&issue["title"]),
             prompt: first_prompt(issue, &id, &default_branch, earlier) + &team_note(&claim["note"]).unwrap_or_default(),
             note_seen: claim["note"]["at"].as_i64().unwrap_or(0),
@@ -675,6 +674,7 @@ impl Engine {
             repo,
             folder,
             local_branch,
+            default_branch,
             started: false,
             answers_seen: 0,
             nudged: false,
@@ -781,11 +781,12 @@ impl Engine {
                 resume: false,
                 prompt: &prompt,
                 limit,
+                settings: None,
             };
             let how = claude::run(&job, &stopper, |heard| {
                 let _ = events.send(match heard {
                     Heard::Doing(words) => Event::Doing { session: id.clone(), words },
-                    Heard::Limits(windows) => Event::Limits(windows),
+                    Heard::Limits(report) => Event::Limits(report),
                 });
             });
             let _ = events.send(Event::Ended { session: id, how: how.unwrap_or_else(Ended::Account) });
@@ -849,6 +850,27 @@ impl Engine {
         self.drop_run(session);
     }
 
+    /// Reads how the repo is tested, once per run. A damaged file is read again at each turn, as a person may have mended it.
+    fn read_plan(&mut self, at: usize, client: &Client) {
+        let run = &self.runs[at];
+        if matches!(run.plan, Some(check::Plan::Untested | check::Plan::Run(_))) {
+            return;
+        }
+        // Without a connection, the version fetched with the copy is used.
+        let _ = git::refresh(&run.repo_path, &run.default_branch);
+        let plan = check::plan(&run.repo_path, &run.default_branch);
+        let say = |body: String| {
+            let _ = client.call("log_activity", json!({ "session": run.session, "type": "error", "body": body }), None);
+        };
+        if let check::Plan::Damaged(why) = &plan {
+            say(format!("The repo's tests cannot run, so this work cannot be handed in until it is fixed: {why}"));
+        } else if let (check::Plan::Run(_), Some(agent)) = (&plan, self.config.agent.as_ref().filter(|a| !a.program.is_empty())) {
+            // Only Claude Code asks before a tool call. Said here, so that nobody takes the work for tested.
+            say(format!("Captain does not run the repo's tests before this hand-in: {} works on the issue, and the check needs Claude Code.", if agent.name.is_empty() { "another agent program" } else { &agent.name }));
+        }
+        self.runs[at].plan = Some(plan);
+    }
+
     /// Starts or continues the conversation of a run.
     fn go_on(&mut self, session: &str) {
         // One agent per issue: a run that has a process never gets a second one.
@@ -861,6 +883,12 @@ impl Engine {
         if self.runs[at].crashes >= CRASHES {
             let note = format!("This computer stopped {CRASHES} times in a row in the middle of this issue, so the agent did not try again. Pushed work is on the branch");
             return self.hand_back(session, note, true);
+        }
+        // A run from before this was noted gets it now.
+        if self.runs[at].default_branch.is_empty()
+            && let Some(branch) = team.branches.get(&self.runs[at].repo.to_lowercase())
+        {
+            self.runs[at].default_branch = branch.clone();
         }
         // The copy can be gone after a restart: deleted by hand, or with the whole working folder.
         let mut restored = None;
@@ -918,9 +946,18 @@ impl Engine {
                 _ => next,
             }
         };
+        self.read_plan(at, &client);
         let run = self.runs[at].clone();
         let run_folder = match self.home.run_folder(session) {
             Ok(folder) => folder,
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
+        // Claude Code asks this program before the agent's hand-in goes through, and the repo's tests run then.
+        let settings = match check::settings(session, run.plan.as_ref()) {
+            Ok(settings) => settings,
             Err(why) => {
                 self.problem = Some(why);
                 return;
@@ -951,11 +988,12 @@ impl Engine {
                 resume: run.started,
                 prompt: &prompt,
                 limit,
+                settings: Some(&settings),
             };
             let tell = |heard| {
                 let _ = events.send(match heard {
                     Heard::Doing(words) => Event::Doing { session: run.session.clone(), words },
-                    Heard::Limits(windows) => Event::Limits(windows),
+                    Heard::Limits(report) => Event::Limits(report),
                 });
             };
             let how = match &agent {
@@ -996,6 +1034,9 @@ impl Engine {
                 if handed_over && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
+                } else if let Some(why) = self.home.run_folder(session).ok().and_then(|folder| std::fs::read_to_string(check::gave_up_file(&folder)).ok()) {
+                    // The check before the hand-in gave the issue back itself, after the last failed try.
+                    self.watcher.notice(Notice::Failed { issue, title, why });
                 }
                 return self.drop_run(session);
             }
@@ -1065,6 +1106,15 @@ impl Engine {
         }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let run = self.runs.remove(at);
+        // What Captain counts now is what a later claim is compared with, to see whether a person allowed new tries.
+        let tally = check::tally(&self.home, &run.team, &run.issue);
+        if tally.exists()
+            && let Some(team) = self.teams.iter().find(|t| t.connection.team() == run.team)
+            && let Ok(issue) = team.client.call("get_issue", json!({ "issue": run.issue }), None)
+            && let Some(attempts) = issue["attempts"].as_i64()
+        {
+            check::compare(&tally, attempts);
+        }
         if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch, &run.issue).unwrap_or(false) {
             self.kept.push(run.folder.display().to_string());
         }

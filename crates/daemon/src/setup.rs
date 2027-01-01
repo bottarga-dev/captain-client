@@ -40,8 +40,6 @@ pub fn disconnect(home: &Home, team: &str) -> Result<()> {
     home.save_config(&config)
 }
 
-/// Chooses the one folder agents work in. Repos are fetched into it, and runs get their copies there.
-/// Work already under way stays where it is.
 /// Sets the share of the subscription's limit, in percent, at which no new work starts.
 pub fn set_hold_at(home: &Home, percent: u32) -> Result<u32> {
     if !(50..=100).contains(&percent) {
@@ -53,6 +51,8 @@ pub fn set_hold_at(home: &Home, percent: u32) -> Result<u32> {
     Ok(percent)
 }
 
+/// Chooses the one folder agents work in. Repos are fetched into it, and runs get their copies there.
+/// Work already under way stays where it is.
 pub fn set_folder(home: &Home, folder: &Path) -> Result<std::path::PathBuf> {
     std::fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
     let folder = folder.canonicalize().map_err(|e| format!("Cannot use {}: {e}", folder.display()))?;

@@ -124,6 +124,15 @@ pub struct Run {
     #[serde(default)]
     pub asking: bool,
     pub since: i64,
+    /// The branch the work goes into. Its version of the test settings counts, not the agent's.
+    #[serde(default)]
+    pub default_branch: String,
+    /// How the repo is tested before the work is handed in. Nothing means that was not read yet.
+    #[serde(default)]
+    pub plan: Option<crate::check::Plan>,
+    /// How many failed attempts Captain had counted on the issue when this run claimed it.
+    #[serde(default)]
+    pub attempts: i64,
     /// Turns of the conversation that ended by themselves.
     #[serde(default)]
     pub turns: u32,

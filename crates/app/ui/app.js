@@ -370,7 +370,7 @@ function used(usage) {
 }
 // The share of each limit that is used, as Claude Code reported it in the last run.
 function shares(limits) {
-  const name = (w) => w.name === "five_hour" ? "5-hour limit" : w.name === "seven_day" ? "weekly limit" : w.name.replace("seven_day_", "weekly ").replaceAll("_", " ") + " limit";
+  const name = (w) => w.name === "five_hour" ? "5-hour limit" : w.name === "seven_day" ? "weekly limit" : w.name === "seven_day_overage_included" ? "weekly Fable limit" : w.name.replace("seven_day_", "weekly ").replaceAll("_", " ") + " limit";
   const live = (limits || []).filter((w) => w.resets_at > Date.now());
   return live.length > 0 && sub(live.map((w) => Math.round(w.share * 100) + "% of the " + name(w) + " used").join(", "), "wrap");
 }
