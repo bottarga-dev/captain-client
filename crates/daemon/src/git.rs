@@ -2,7 +2,8 @@
 
 use crate::Result;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
@@ -11,7 +12,7 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         // Fail instead of waiting for a password nobody can type.
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git did not start: {e}"))?;
     if out.status.success() {
@@ -43,6 +44,44 @@ pub fn inspect(path: &Path) -> Result<(PathBuf, Option<String>)> {
 /// The branch on GitHub for an issue. Every run of the issue continues the same one.
 pub fn remote_branch(issue: &str) -> String {
     format!("captain/{issue}")
+}
+
+/// Whether the text is a commit as Captain takes one: 7 to 40 hex characters.
+pub fn is_sha(text: &str) -> bool {
+    (7..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commit a copy stands at.
+pub fn head(folder: &Path) -> Result<String> {
+    git(folder, &["rev-parse", "HEAD"])
+}
+
+/// The commit the branch stands at on GitHub right now, if it is there. Asks GitHub, and gives up after a while,
+/// so that a network that hangs never holds up a run.
+pub fn remote_head(folder: &Path, branch: &str, patience: Duration) -> Option<String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["ls-remote", "--quiet", "origin", &format!("refs/heads/{branch}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if started.elapsed() > patience {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // One short line, so it was all written before git ended.
+    let out = child.wait_with_output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    said.split_whitespace().next().filter(|sha| out.status.success() && is_sha(sha)).map(str::to_string)
 }
 
 /// Makes a fresh copy that starts from earlier work on the issue if there is any, else from the default branch.

@@ -9,6 +9,10 @@ pub struct Outcome {
     /// The fault is this computer's or GitHub's, not the change's, so trying again can work.
     pub again: bool,
     pub note: String,
+    /// The commit the merge made on the target branch. A squash makes a new one, so it is not the reviewed commit.
+    pub sha: Option<String>,
+    /// The branch it was merged into.
+    pub target: Option<String>,
 }
 
 /// Where `gh` is. An app started from the Dock does not get the folders a terminal searches.
@@ -27,13 +31,46 @@ pub fn merge(program: &str, repo: &str, number: i64, head: &str) -> Outcome {
         .stdin(Stdio::null())
         .output();
     match out {
-        Err(e) => Outcome { ok: false, again: true, note: format!("GitHub's program gh did not start on the reviewer's computer: {e}") },
-        Ok(out) if out.status.success() => Outcome { ok: true, again: false, note: String::new() },
+        Err(e) => Outcome { ok: false, again: true, note: format!("GitHub's program gh did not start on the reviewer's computer: {e}"), sha: None, target: None },
+        Ok(out) if out.status.success() => {
+            let (sha, target) = made(program, repo, number);
+            Outcome { ok: true, again: false, note: String::new(), sha, target }
+        }
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).trim().chars().take(400).collect::<String>();
-            Outcome { ok: false, again: !about_the_change(&said), note: said }
+            Outcome { ok: false, again: !about_the_change(&said), note: said, sha: None, target: None }
         }
     }
+}
+
+/// The commit a merge made and the branch it went into, as GitHub tells them. `gh pr merge` itself prints neither.
+/// The merge stands without them: whatever is missing comes later, when GitHub tells Captain itself.
+fn made(program: &str, repo: &str, number: i64) -> (Option<String>, Option<String>) {
+    let mut found = (None, None);
+    for wait in [0, 1500] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        let out = Command::new(program)
+            .args(["pr", "view", &number.to_string(), "--repo", repo, "--json", "mergeCommit,baseRefName"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(out) = out
+            && out.status.success()
+        {
+            found = read_made(&String::from_utf8_lossy(&out.stdout));
+        }
+        if found.0.is_some() {
+            break;
+        }
+    }
+    found
+}
+
+fn read_made(said: &str) -> (Option<String>, Option<String>) {
+    let said: serde_json::Value = serde_json::from_str(said).unwrap_or_default();
+    let sha = said["mergeCommit"]["oid"].as_str().filter(|sha| crate::git::is_sha(sha));
+    let target = said["baseRefName"].as_str().filter(|name| !name.is_empty() && name.len() <= 200);
+    (sha.map(str::to_string), target.map(str::to_string))
 }
 
 /// Whether GitHub refused because of the change itself, so that an agent has to work on it again.
@@ -51,5 +88,16 @@ mod tests {
         assert!(!super::about_the_change("To get started with GitHub CLI, please run: gh auth login"));
         assert!(!super::about_the_change("GraphQL: Squash merges are not allowed on this repository."));
         assert!(super::merge("/nowhere/gh", "acme/web", 3, "abc").again);
+    }
+
+    #[test]
+    fn the_merge_commit_is_read_from_what_github_says() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let said = format!(r#"{{"baseRefName":"main","mergeCommit":{{"oid":"{sha}"}}}}"#);
+        assert_eq!(super::read_made(&said), (Some(sha.to_string()), Some("main".to_string())));
+        // A merge that GitHub has not made yet, such as one waiting in a queue, has no commit to tell.
+        assert_eq!(super::read_made(r#"{"baseRefName":"main","mergeCommit":null}"#), (None, Some("main".to_string())));
+        assert_eq!(super::read_made(r#"{"mergeCommit":{"oid":"not a commit"}}"#), (None, None));
+        assert_eq!(super::read_made("gh: not signed in"), (None, None));
     }
 }

@@ -54,8 +54,11 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const config = join(home, "config.json");
   // A stand-in for GitHub's program, which writes down what it was asked to merge.
   const gh = join(box, "gh"), merged = join(box, "merged.txt");
+  // A squash merge makes a commit that is not the reviewed one. The stand-in tells this one when asked what the merge made.
+  const squashed = "5a".repeat(20);
+  writeFileSync(join(box, "squashed"), squashed);
   // The stand-in for gh writes down what it was asked, and keeps each release as a file that says whether it is a draft.
-  writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${merged}"\ncase "$1 $2" in\n"release view") cat "${box}/release-$3" 2>/dev/null || exit 1;;\n"release create") cat > "${box}/notes-$3"; echo true > "${box}/release-$3";;\n"release edit") echo false > "${box}/release-$3";;\nesac\n`);
+  writeFileSync(gh, `#!/bin/sh\necho "$@" >> "${merged}"\ncase "$1 $2" in\n"pr view") echo '{"baseRefName":"main","mergeCommit":{"oid":"'"$(cat "${box}/squashed")"'"}}';;\n"release view") cat "${box}/release-$3" 2>/dev/null || exit 1;;\n"release create") cat > "${box}/notes-$3"; echo true > "${box}/release-$3";;\n"release edit") echo false > "${box}/release-$3";;\nesac\n`);
   chmodSync(gh, 0o755);
   writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), claude: fakeClaude, gh }));
 
@@ -71,6 +74,7 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   // Copies are made in the working folder. A folder that is not there would pass for "all removed", so one must have been made first.
   const copies = () => readdirSync(join(folder, "work/acme-web"));
   const pushed = (n) => git("-C", origin, "show", `captain/DR-${n}:work.txt`);
+  const trail = async (n) => (await call("get_issue", { issue: n })).trail;
   const machine = async () => (await call("get_team")).agents.find((a) => a.id === agent.id).machine;
 
   const [easy, ask, forgetful] = [await add("Easy"), await add("Ask"), await add("Forgetful")];
@@ -81,6 +85,15 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   const prompts = readdirSync(home).filter((f) => f.startsWith("conversation-")).map((f) => readFileSync(join(home, f), "utf8"));
   assert.ok(prompts.length > 0 && prompts.every((p) => p.includes("<team-note>\nDo not change public routes\n</team-note>")));
   assert.equal(pushed(easy), "easy");
+
+  // The trail gets what only this computer knows: the worker, the working copy with the commit it started from, and the push.
+  const base = git("-C", origin, "rev-parse", "main"), tip = (n) => git("-C", origin, "rev-parse", `captain/DR-${n}`);
+  const told = async (n, kind) => (await trail(n)).filter((e) => e.kind === kind);
+  await until("the push is on the trail", async () => (await told(easy, "pushed")).length === 1);
+  assert.match((await told(easy, "picked_up"))[0].text, /^Picked up, attempt 1, worker [123]\b/);
+  const [made] = await told(easy, "workspace"), [push] = await told(easy, "pushed");
+  assert.deepEqual([made.text, made.data.base, made.url], [`Made a working copy on branch captain/DR-${easy} from ${base.slice(0, 7)}`, base, `https://github.com/acme/web/commit/${base}`]);
+  assert.deepEqual([push.text, push.data.head, push.url], [`Pushed ${tip(easy).slice(0, 7)} to captain/DR-${easy}`, tip(easy), `https://github.com/acme/web/commit/${tip(easy)}`]);
   await until("the machine shows as online", async () => (await machine()).online);
   await until("an agent that stops too early is reminded once", async () => (await status(forgetful)) === "in_review");
 
@@ -89,6 +102,14 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
   await until("the answer is used", async () => (await status(ask)) === "in_review");
   assert.equal(pushed(ask), "chose blue");
+  // Runs that go on at the same time have workers of their own, and each run is listed once however often it was continued.
+  const workers = [];
+  for (const n of [easy, ask, forgetful]) {
+    await until(`the push of DR-${n} is on the trail`, async () => (await told(n, "pushed")).some((e) => e.data.head === tip(n)));
+    assert.deepEqual([(await told(n, "workspace")).length, (await told(n, "pushed")).length], [1, 1]);
+    workers.push((await told(n, "picked_up"))[0].data.worker);
+  }
+  assert.deepEqual(workers.toSorted(), ["1", "2", "3"]);
   await until("the copies are removed", () => copies().length === 0);
   assert.equal(readFileSync(join(clone, "readme.md"), "utf8"), "my own unsaved change");
 
@@ -125,7 +146,11 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await github("check_suite", { check_suite: { head_sha: head, status: "completed", conclusion: "success", app: { id: 5 } } });
   await call("update_project", { id: project, paused: false });
   await until("the reviewer approves and its machine merges", async () => (await status(reviewed)) === "done");
-  assert.equal(readFileSync(merged, "utf8").trim(), `pr merge 21 --repo acme/web --squash --match-head-commit ${head}`);
+  assert.equal(readFileSync(merged, "utf8").trim(), `pr merge 21 --repo acme/web --squash --match-head-commit ${head}\npr view 21 --repo acme/web --json mergeCommit,baseRefName`);
+  // GitHub has not said that it merged. The trail has the merge commit from the reviewer's machine, apart from the reviewed one.
+  const [merge] = (await trail(reviewed)).filter((e) => e.kind === "merged");
+  assert.deepEqual([merge.data.sha, merge.data.head, merge.data.into, merge.url], [squashed, head, "main", `https://github.com/acme/web/commit/${squashed}`]);
+  assert.match(merge.text, new RegExp(`^Merged acme/web#21 into main as ${squashed.slice(0, 7)}, by laptop, the reviewer's machine`));
   const review = (await call("get_issue", { issue: reviewed })).review;
   assert.deepEqual([review.verdict, review.notes, review.merge], ["approve", `Read ${head.slice(0, 7)}: easy`, "done"]);
   await until("the reviewer's copy is removed", () => copies().length === 0);

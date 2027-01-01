@@ -16,6 +16,10 @@ const MINUTE: i64 = 60_000;
 const SYNC_EVERY: Duration = Duration::from_secs(30);
 /// Many issues can become ready at once. Waiting a moment answers them with one round of requests.
 const SETTLE: Duration = Duration::from_millis(500);
+/// How often a run's branch on GitHub is looked at, to tell Captain's trail about pushes.
+const LOOK_FOR_PUSHES: Duration = Duration::from_secs(20);
+/// Captain's trail lists this many pushes of an issue at most, so more are not kept to send.
+const MOST_PUSHES: usize = 100;
 /// A run during which Captain died this often in a row is given back: something in it may be what brings the computer down.
 const CRASHES: u32 = 3;
 
@@ -82,6 +86,8 @@ pub enum Event {
     Wake(String),
     Doing { session: String, words: String },
     Ended { session: String, how: Ended },
+    /// The branch of a run stands at a new commit on GitHub.
+    Pushed { session: String, head: String },
     Merged { team: String, issue: String, outcome: merge::Outcome },
     Released { team: String, work: Value, outcome: std::result::Result<(), String> },
     Pause(bool),
@@ -294,9 +300,20 @@ impl Engine {
                 }
             }
             Event::Ended { session, how } => self.ended(&session, how),
+            Event::Pushed { session, head } => {
+                self.note_push(&session, head);
+                self.tell_trail(&session);
+            }
             Event::Merged { team, issue, outcome } => {
                 if let Some(t) = self.teams.iter().find(|t| t.connection.team() == team) {
-                    let _ = t.client.call("merge_result", json!({ "issue": issue, "ok": outcome.ok, "again": outcome.again, "note": outcome.note }), None);
+                    let mut result = json!({ "issue": issue, "ok": outcome.ok, "again": outcome.again, "note": outcome.note });
+                    // The trail then shows the merge commit before GitHub tells Captain about it.
+                    for (key, value) in [("sha", outcome.sha), ("target", outcome.target)] {
+                        if let Some(value) = value {
+                            result[key] = value.into();
+                        }
+                    }
+                    let _ = t.client.call("merge_result", result, None);
                 }
                 self.merging.remove(&(team, issue));
             }
@@ -350,8 +367,13 @@ impl Engine {
         self.save();
         let started = Instant::now();
         while !self.active.is_empty() && started.elapsed() < Duration::from_secs(15) {
-            if let Ok(Event::Ended { session, .. }) = inbox.recv_timeout(Duration::from_secs(1)) {
-                self.active.remove(&session);
+            match inbox.recv_timeout(Duration::from_secs(1)) {
+                Ok(Event::Ended { session, .. }) => {
+                    self.active.remove(&session);
+                }
+                // Only written down, so that stopping stays quick. The next start tells the trail.
+                Ok(Event::Pushed { session, head }) => self.note_push(&session, head),
+                _ => {}
             }
         }
         for team in self.teams.iter().filter(|t| t.known && !t.removed) {
@@ -460,6 +482,10 @@ impl Engine {
 
         let id = team.connection.team().to_string();
         let sessions = answer["sessions"].as_array().cloned().unwrap_or_default();
+        // What the trail could not be told earlier, before a run that Captain has closed is forgotten.
+        for session in self.runs.iter().filter(|r| r.team == id && (!r.told || !r.unsent.is_empty())).map(|r| r.session.clone()).collect::<Vec<_>>() {
+            self.tell_trail(&session);
+        }
         let mut changed = false;
         for run in self.runs.iter().filter(|r| r.team == id).cloned().collect::<Vec<_>>() {
             let Some(theirs) = sessions.iter().find(|s| s["id"] == run.session.as_str()) else {
@@ -597,12 +623,15 @@ impl Engine {
                 let name = format!("{id}-{}", &session[..6]);
                 let folder = self.copies(&repo).join(&name);
                 let local_branch = format!("captain-local/{name}");
-                git::prepare(&local, &folder, &local_branch, &id, &branch).map(|earlier| (local, folder, local_branch, branch, earlier))
+                git::prepare(&local, &folder, &local_branch, &id, &branch).map(|earlier| {
+                    let base = git::head(&folder).unwrap_or_default();
+                    (local, folder, local_branch, branch, earlier, base)
+                })
             }
             (Err(why), _) => Err(why),
             _ => Err(format!("The repo {repo} is not set up on this computer")),
         };
-        let (local, folder, local_branch, default_branch, earlier) = match ready {
+        let (local, folder, local_branch, default_branch, earlier, base) = match ready {
             Ok(ready) => ready,
             Err(why) => {
                 // A repo this computer may not read is no fault of the issue, so it does not count as a failed try.
@@ -632,6 +661,12 @@ impl Engine {
             nudged: false,
             asking: false,
             since: now(),
+            // Earlier work is on GitHub already. Only what this run adds is a push of its own.
+            pushed: if earlier { base.clone() } else { String::new() },
+            base,
+            worker: 0,
+            told: false,
+            unsent: vec![],
             turns: 0,
             running: false,
             interrupted: false,
@@ -639,6 +674,52 @@ impl Engine {
         });
         self.save();
         self.go_on(&session);
+        self.tell_trail(&session);
+    }
+
+    /// Writes down that a run's branch stands at a new commit on GitHub, for the trail to be told.
+    fn note_push(&mut self, session: &str, head: String) {
+        let Some(run) = self.runs.iter_mut().find(|r| r.session == session && r.pushed != head) else { return };
+        run.pushed = head.clone();
+        if run.unsent.len() < MOST_PUSHES {
+            run.unsent.push(head);
+        }
+        self.save();
+    }
+
+    /// Tells Captain's trail what only this computer knows about a run: its worker and working copy, once, and each push.
+    /// Captain ignores what it was told before. What does not arrive is sent again with a later report.
+    fn tell_trail(&mut self, session: &str) {
+        let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
+        let Some(team) = self.teams.iter().find(|t| t.connection.team() == self.runs[at].team) else { return };
+        let client = team.client.clone();
+        let branch = git::remote_branch(&self.runs[at].issue);
+        // A refusal means the fact is malformed or the run is not ours, and neither changes by asking again.
+        let settled = |input: Value| !matches!(client.call("report_step", input, None), Err(Fault::Unreachable(_)));
+        let before = (self.runs[at].told, self.runs[at].unsent.len());
+        if !self.runs[at].told {
+            let run = &self.runs[at];
+            let mut input = json!({ "session": session, "step": "started", "branch": branch });
+            if run.worker > 0 {
+                input["worker"] = run.worker.into();
+            }
+            if git::is_sha(&run.base) {
+                input["base"] = run.base.as_str().into();
+            }
+            if let Some(folder) = self.home.trail_folder(session) {
+                input["run_folder"] = folder.into();
+            }
+            self.runs[at].told = settled(input);
+        }
+        while self.runs[at].told && !self.runs[at].unsent.is_empty() {
+            if !settled(json!({ "session": session, "step": "pushed", "branch": branch, "head": self.runs[at].unsent[0] })) {
+                break;
+            }
+            self.runs[at].unsent.remove(0);
+        }
+        if before != (self.runs[at].told, self.runs[at].unsent.len()) {
+            self.save();
+        }
     }
 
     /// A captain run: a short conversation that reads one column and saves its order. It takes a worker while it lasts.
@@ -867,6 +948,11 @@ impl Engine {
                 _ => next,
             }
         };
+        // A worker's number is its place among the runs going on at once.
+        let taken: HashSet<usize> = self.runs.iter().filter(|r| r.session != session && self.active.contains_key(&r.session)).map(|r| r.worker).collect();
+        if self.runs[at].worker == 0 || taken.contains(&self.runs[at].worker) {
+            self.runs[at].worker = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+        }
         let run = self.runs[at].clone();
         let run_folder = match self.home.run_folder(session) {
             Ok(folder) => folder,
@@ -901,6 +987,28 @@ impl Engine {
                 prompt: &prompt,
                 limit,
             };
+            // Looks at the branch on GitHub while the agent works, and once more when it has ended: agents push
+            // with plain git, which tells nobody.
+            let (ended, end) = channel::<()>();
+            let watch = {
+                let (events, folder, session, branch) = (events.clone(), run.folder.clone(), run.session.clone(), git::remote_branch(&run.issue));
+                let mut last = run.pushed.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let working = end.recv_timeout(LOOK_FOR_PUSHES) == Err(RecvTimeoutError::Timeout);
+                        // Nothing new can be on GitHub while the copy still stands at the commit that is there.
+                        if git::head(&folder).is_ok_and(|head| head != last)
+                            && let Some(head) = git::remote_head(&folder, &branch, Duration::from_secs(20)).filter(|head| *head != last)
+                        {
+                            last = head.clone();
+                            let _ = events.send(Event::Pushed { session: session.clone(), head });
+                        }
+                        if !working {
+                            return;
+                        }
+                    }
+                })
+            };
             let tell = |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
             };
@@ -908,6 +1016,9 @@ impl Engine {
                 Some(agent) => crate::screen::run(&job, agent, &stopper, tell),
                 None => claude::run(&job, &stopper, tell),
             };
+            // The last push is told before the end of the turn, while the run is still known here.
+            drop(ended);
+            let _ = watch.join();
             // Not starting at all is about this computer, not about the issue.
             let how = how.unwrap_or_else(Ended::Account);
             let _ = events.send(Event::Ended { session: run.session, how });
