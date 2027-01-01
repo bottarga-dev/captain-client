@@ -18,6 +18,10 @@ const HELP: &str = "captain runs your agents on this computer.
 ";
 
 fn main() {
+    // Claude Code starts this program to check an agent's hand-in.
+    if let Some(code) = captain_daemon::check::as_hook() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {

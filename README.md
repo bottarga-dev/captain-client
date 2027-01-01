@@ -20,6 +20,22 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
 Agents push to a branch named `captain/<issue>`. You never delete copies by hand: the daemon removes a copy by itself once the run is over and GitHub has everything in it, and removes the run's local branch once the issue is Done, Canceled or a Duplicate, or its pull request was merged. It asks GitHub first and never goes by what it remembers. A copy with files that are not committed, or with commits that were not pushed, is kept and listed with the reason, by `captain status` and in the app. It is looked at again every minute, so it goes by itself once you have committed and pushed, or thrown away, what was left. The daemon also keeps the default branch of each repo it fetched at GitHub's, so every new copy starts from the current one. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### Tests before review
+
+A repo can say how it is tested, in a file named `.captain.json` at its top:
+
+```
+{ "tests": { "command": "cargo test --workspace", "attempts": 3, "minutes": 15 } }
+```
+
+When an agent hands its work in, the daemon first runs that command in the agent's copy of the repo, in your login shell. If the tests pass, the work goes on to review. If they fail, or take longer than `minutes`, the hand-in is stopped and the same agent gets the output to fix the cause. After `attempts` failed tries (3 unless the file says otherwise) the agent is stopped and the issue goes back as failed, with the last output in its note, for a person to look at. Each result is written on the issue.
+
+- The file is read from the default branch on GitHub when the run starts. A version that an agent changed or deleted on its own branch does not count until a person has merged it.
+- Only work that is committed and pushed is tested, because that is what a reviewer gets. Otherwise the agent is told to commit and push first, which is no failed try. An issue that needed no change can be handed in without a branch.
+- The failed tries are counted in a file per issue on this computer, so stopping Captain does not start the count again, and neither does an issue that is given back for another reason, such as the subscription's limit. The count ends when the tests pass, or when a person lets agents try again.
+- A repo without the file, or without a command in it, is not tested, and the issue says so. A file that is there but damaged stops the hand-in, and the agent asks a person. Once it is mended on the default branch, the answer lets the agent go on.
+- Other agent programs (below) cannot be checked this way: only Claude Code asks before it hands in. Their issues say that the tests were not run.
+
 ### Other agent programs
 
 Issues can go to another agent program in place of Claude Code. Such programs print nothing a program can read, so the daemon starts one in a terminal of its own and reads its screen. You describe the program and the words on its screen under `agent` in `~/.captain/config.json`:
