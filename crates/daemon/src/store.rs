@@ -122,7 +122,19 @@ pub struct Run {
     #[serde(default)]
     pub note_seen: i64,
     pub nudged: bool,
+    /// It asked a person something and no process runs for it. Its worker is free until the answer comes.
+    #[serde(default)]
+    pub asking: bool,
     pub since: i64,
+    /// The branch the work goes into. Its version of the test settings counts, not the agent's.
+    #[serde(default)]
+    pub default_branch: String,
+    /// How the repo is tested before the work is handed in. Nothing means that was not read yet.
+    #[serde(default)]
+    pub plan: Option<crate::check::Plan>,
+    /// How many failed attempts Captain had counted on the issue when this run claimed it.
+    #[serde(default)]
+    pub attempts: i64,
     /// Turns of the conversation that ended by themselves.
     #[serde(default)]
     pub turns: u32,
@@ -181,11 +193,15 @@ impl Home {
     }
 }
 
-fn make_private_folder(folder: &Path) -> Result<()> {
+pub(crate) fn make_private_folder(folder: &Path) -> Result<()> {
     fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // The check before a hand-in opens these folders from inside the fence, where nothing about them can be changed.
+        if fs::metadata(folder).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o700) {
+            return Ok(());
+        }
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -204,7 +220,9 @@ pub fn write<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let text = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let draft = path.with_extension("draft");
     let mut options = File::options();
-    options.write(true).create(true).truncate(true);
+    // Always a new file: a run can write in some of these folders, and a link it left there must not be followed.
+    let _ = fs::remove_file(&draft);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options

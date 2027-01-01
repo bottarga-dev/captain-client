@@ -29,17 +29,34 @@ Every run, also captain, reviewer and release runs and [other agent programs](#o
 - Claude Code's own folders (`~/.claude`, `~/.claude.json`) and, on a Mac, your keychain, where Claude Code keeps its sign-in
 - the folders build tools keep their downloads in, such as `~/.cargo`, `~/.npm`, `~/.cache`, `~/Library/Caches`, `~/.gradle`, `~/.m2` and `~/go`
 
-Everywhere else a write fails with "Operation not permitted": your home folder, your other repos, the copies of other issues, Captain's own folder. Reading, starting programs and the network are not fenced, so `git push`, `gh` and builds work as before.
+Everywhere else a write fails with "Operation not permitted": your home folder, your other repos, the copies of other issues, Captain's own folder (but for the one folder in it where the [tests before review](#tests-before-review) of this issue keep their count). Reading, starting programs and the network are not fenced, so `git push`, `gh` and builds work as before.
 
 On a Mac the run is started through `sandbox-exec`. On Linux it gets Landlock rules, which need Linux 5.19 or newer and no extra program. `captain run` says so if this computer cannot fence runs in, and then starts them without. The list of folders is `writable` in `crates/daemon/src/fence.rs`.
 
-Three things to know:
+Four things to know:
 
 - A Mac puts no fence inside a fence. A tool that makes its own, such as `swift build`, Bazel or a browser started by a test, must be told to go without (`swift build --disable-sandbox`, `--no-sandbox`), or it fails with `sandbox_apply: Operation not permitted`.
 - `sudo` does not work inside the fence on either system.
 - The fence is about files. It does not stop a force push or a merge, which happen on GitHub: protect the default branch there with a branch rule.
+- The run can write in the repo its copy was made from, and the daemon's own git works there outside the fence. That git runs no hooks and no `core.fsmonitor`, so a script left there does not start. It does follow the repo's other settings, because your sign-in and Git LFS can depend on them. A run that sets a filter, `core.sshCommand` or `credential.helper` in the repo's git settings could still have the daemon start a program without the fence.
 
 If a tool needs a folder that is not on the list, add it to `~/.captain/config.json` as `"writable": ["/a/folder"]`, with its full path. `"no_fence": true` starts runs without the fence.
+
+### Tests before review
+
+A repo can say how it is tested, in a file named `.captain.json` at its top:
+
+```
+{ "tests": { "command": "cargo test --workspace", "attempts": 3, "minutes": 15 } }
+```
+
+When an agent hands its work in, the daemon first runs that command in the agent's copy of the repo, in your login shell. If the tests pass, the work goes on to review. If they fail, or take longer than `minutes`, the hand-in is stopped and the same agent gets the output to fix the cause. After `attempts` failed tries (3 unless the file says otherwise) the agent is stopped and the issue goes back as failed, with the last output in its note, for a person to look at. Each result is written on the issue.
+
+- The file is read from the default branch on GitHub when the run starts. A version that an agent changed or deleted on its own branch does not count until a person has merged it.
+- Only work that is committed and pushed is tested, because that is what a reviewer gets. Otherwise the agent is told to commit and push first, which is no failed try. An issue that needed no change can be handed in without a branch.
+- The failed tries are counted in a file per issue on this computer, so stopping Captain does not start the count again, and neither does an issue that is given back for another reason, such as the subscription's limit. The count ends when the tests pass, or when a person lets agents try again.
+- A repo without the file, or without a command in it, is not tested, and the issue says so. A file that is there but damaged stops the hand-in, and the agent asks a person. Once it is mended on the default branch, the answer lets the agent go on.
+- Other agent programs (below) cannot be checked this way: only Claude Code asks before it hands in. Their issues say that the tests were not run.
 
 ### Other agent programs
 

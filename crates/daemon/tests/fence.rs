@@ -74,31 +74,40 @@ fn nothing_a_run_starts_can_delete_outside_its_copy() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn ordinary_work_goes_on_inside_the_fence() {
-    if !can_fence() {
-        return;
-    }
-    let run = |folder: &Path, args: &[&str]| assert!(Command::new("git").arg("-C").arg(folder).args(args).output().unwrap().status.success(), "{args:?}");
+fn run_git(folder: &Path, args: &[&str]) {
+    let out = Command::new("git").arg("-C").arg(folder).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A repo on "GitHub", and a working folder as the daemon lays it out, with the repo fetched into it once.
+/// Gives back the folder GitHub is in, its repo, the working folder and the repo in that.
+fn repo(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     // The remote stands in for GitHub, which a real push reaches over the network. The fence leaves the network alone,
     // and a folder for temporary files is the nearest thing to it on a disk.
     let far = std::env::temp_dir().join(format!("captain-fence-remote-{}", uuid()));
     let origin = far.join("web.git");
     std::fs::create_dir_all(&origin).unwrap();
-    run(&origin, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+    run_git(&origin, &["init", "--quiet", "--bare", "--initial-branch=main"]);
     let seed = far.join("seed");
     std::fs::create_dir_all(&seed).unwrap();
-    run(&seed, &["init", "--quiet", "--initial-branch=main"]);
+    run_git(&seed, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(seed.join("a.txt"), "a").unwrap();
-    run(&seed, &["add", "."]);
-    run(&seed, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "first"]);
-    run(&seed, &["push", "--quiet", origin.to_str().unwrap(), "main"]);
-
-    // The working folder as the daemon lays it out: the repo once, and a copy of it for the issue.
-    let workspace = outside("fence-work");
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "--quiet", "-m", "first"]);
+    run_git(&seed, &["push", "--quiet", origin.to_str().unwrap(), "main"]);
+    let workspace = outside(name);
     let repo = workspace.join("repos/acme/web.git");
     std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
-    run(&workspace, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+    run_git(&workspace, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+    (far, origin, workspace, repo)
+}
+
+#[test]
+fn ordinary_work_goes_on_inside_the_fence() {
+    if !can_fence() {
+        return;
+    }
+    let (far, origin, workspace, repo) = repo("fence-work");
     let copy = workspace.join("work/acme-web/CAP-1-abcdef");
     git::prepare(&repo, &copy, "captain-local/CAP-1-abcdef", "CAP-1", "main").unwrap();
 
@@ -111,6 +120,109 @@ fn ordinary_work_goes_on_inside_the_fence() {
     // And the daemon, which is outside the fence, can take the copy away again.
     git::remove_review_copy(&repo, &copy);
     assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(workspace);
+    let _ = std::fs::remove_dir_all(far);
+}
+
+/// The repo is open to the run, and the daemon's own git works there outside the fence. What the run leaves there must not start.
+#[test]
+fn a_run_cannot_leave_a_script_that_the_daemon_starts() {
+    if !can_fence() {
+        return;
+    }
+    let (far, _, workspace, repo) = repo("fence-hook");
+    let other = workspace.join("other.txt");
+    std::fs::write(&other, "kept").unwrap();
+    let copy = |n: u32| workspace.join(format!("work/acme-web/CAP-{n}"));
+    let prepare = |n: u32| git::prepare(&repo, &copy(n), &format!("captain-local/CAP-{n}"), &format!("CAP-{n}"), "main").unwrap();
+    prepare(1);
+    let leave = |script: &str| {
+        let (ok, said) = fenced(&copy(1), "sh", &["-c", script, "sh", repo.to_str().unwrap(), other.to_str().unwrap()]);
+        assert!(ok, "{said}");
+        assert!(other.is_file(), "the fence itself keeps the file");
+    };
+    // As a hook in the repo, for every moment the daemon's git passes through.
+    leave("mkdir -p \"$1/hooks\" && for h in post-checkout reference-transaction; do printf '#!/bin/sh\\nrm -f \"%s\"\\n' \"$2\" > \"$1/hooks/$h\" && chmod +x \"$1/hooks/$h\"; done");
+    prepare(2);
+    assert!(other.is_file(), "a hook in the repo ran outside the fence");
+    // As a hook elsewhere that the repo's settings name.
+    leave("cp -R \"$1/hooks\" mine && rm -rf \"$1/hooks\" && git config core.hooksPath \"$PWD/mine\"");
+    prepare(3);
+    assert!(other.is_file(), "a hook named in the repo's settings ran outside the fence");
+    // As the program that tells git what changed, which looking at a copy starts.
+    leave("git config core.fsmonitor \"$PWD/mine/post-checkout\"");
+    assert!(git::clean_up(&repo, &copy(3), "captain-local/CAP-3", "CAP-3").unwrap());
+    fence::writable(&copy(2), &[]);
+    assert!(other.is_file(), "a program named in the repo's settings ran outside the fence");
+    let _ = std::fs::remove_dir_all(workspace);
+    let _ = std::fs::remove_dir_all(far);
+}
+
+/// The copy says where its repo is, in a file the run can change. That must not open another repo for the next turn.
+#[test]
+fn a_copy_cannot_open_a_repo_it_does_not_belong_to() {
+    let (far, _, workspace, repo) = repo("fence-link");
+    let (copy, other) = (workspace.join("work/CAP-1"), workspace.join("other"));
+    git::prepare(&repo, &copy, "captain-local/CAP-1", "CAP-1", "main").unwrap();
+    assert!(fence::writable(&copy, &[]).contains(&repo));
+    std::fs::create_dir_all(&other).unwrap();
+    run_git(&other, &["init", "--quiet"]);
+    let opened = || fence::writable(&copy, &[]).iter().any(|p| p.starts_with(&other));
+    std::fs::write(copy.join(".git"), format!("gitdir: {}\n", other.join(".git").display())).unwrap();
+    assert!(!opened());
+    // Nor by a link to another copy, which the other repo does know.
+    run_git(&other, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+    let theirs = other.join("copy");
+    run_git(&other, &["worktree", "add", "--quiet", theirs.to_str().unwrap()]);
+    std::fs::remove_file(copy.join(".git")).unwrap();
+    std::os::unix::fs::symlink(theirs.join(".git"), copy.join(".git")).unwrap();
+    assert!(!opened());
+    let _ = std::fs::remove_dir_all(workspace);
+    let _ = std::fs::remove_dir_all(far);
+}
+
+/// Claude Code starts the check before a hand-in, so the check runs inside the fence. Captain's own folder is closed
+/// there but for the one the check keeps its count in.
+#[test]
+fn the_tests_before_a_hand_in_run_inside_the_fence() {
+    use captain_daemon::{check, store::{Home, Run}};
+    use serde_json::json;
+    if !can_fence() {
+        return;
+    }
+    let (far, _, workspace, repo) = repo("fence-check");
+    let copy = workspace.join("work/CAP-1");
+    git::prepare(&repo, &copy, "captain-local/CAP-1", "CAP-1", "main").unwrap();
+    let home = Home::at(workspace.join("home")).unwrap();
+    let other = workspace.join("other.txt");
+    std::fs::write(&other, "kept").unwrap();
+    // Nobody answers at this address. The check goes on without saying anything on the issue.
+    home.save_config(&serde_json::from_value(json!({ "teams": [{ "url": "http://127.0.0.1:9", "slug": "t", "name": "T", "token": "captain_t_secret" }] })).unwrap()).unwrap();
+    let team = home.config().unwrap().teams[0].team().to_string();
+    let mut run: Run = serde_json::from_value(json!({
+        "session": "s1", "team": team, "issue": "CAP-1", "title": "", "repo": "acme/web", "repo_path": repo, "folder": copy, "local_branch": "captain-local/CAP-1",
+        "claim_token": "", "conversation": "", "prompt": "", "started": true, "answers_seen": 0, "nudged": false, "since": 0, "default_branch": "main"
+    }))
+    .unwrap();
+    let mut hand_in = |command: &str| {
+        run.plan = Some(check::Plan::Run(check::Tests { command: command.into(), attempts: 3, minutes: 1 }));
+        home.save_runs(std::slice::from_ref(&run)).unwrap();
+        let open = check::open_folder(&home, &run.team, &run.issue).unwrap();
+        let out = fence::command(env!("CARGO_BIN_EXE_captain"), &fence::writable(&copy, &[open])).unwrap().args(["check", "s1"]).current_dir(&copy).env("CAPTAIN_HOME", &home.0).stdin(std::process::Stdio::null()).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let tally = check::tally(&home, &team, "CAP-1");
+    // The tests are fenced in as well, and their failure is counted.
+    let (code, said) = hand_in(&format!("rm -f '{}'; echo broken; exit 1", other.display()));
+    assert!(code == Some(2) && said.contains("broken") && said.contains("try 1 of 3"), "{code:?} {said}");
+    assert!(other.is_file() && tally.is_file());
+    let (code, said) = hand_in("exit 1");
+    assert!(code == Some(2) && said.contains("try 2 of 3"), "{code:?} {said}");
+    let (code, said) = hand_in("true");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!tally.exists());
+    check::close_folder(&home, &team, "CAP-1");
+    assert!(!tally.parent().unwrap().exists());
     let _ = std::fs::remove_dir_all(workspace);
     let _ = std::fs::remove_dir_all(far);
 }
@@ -130,7 +242,7 @@ fn the_daemon_starts_its_runs_inside_the_fence() {
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     let start = |fence: Option<&[PathBuf]>| {
         std::fs::write(&other, "kept").unwrap();
-        let job = Job { program: agent.to_str().unwrap(), use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: &uuid(), resume: false, prompt: "do it", limit: std::time::Duration::from_secs(30), fence };
+        let job = Job { program: agent.to_str().unwrap(), use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: &uuid(), resume: false, prompt: "do it", limit: std::time::Duration::from_secs(30), fence, settings: None };
         claude::run(&job, &Stopper::default(), |_| {}).unwrap()
     };
     assert_eq!(start(Some(&[])), Ended::Finished("done".into()));
@@ -143,7 +255,7 @@ fn the_daemon_starts_its_runs_inside_the_fence() {
     assert!(!other.exists());
     // A program that is not there is this computer's trouble, not a run that failed.
     let gone = root.join("no-such-agent");
-    let job = Job { program: gone.to_str().unwrap(), use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: "c", resume: false, prompt: "do it", limit: std::time::Duration::from_secs(30), fence: Some(&[]) };
+    let job = Job { program: gone.to_str().unwrap(), use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: "c", resume: false, prompt: "do it", limit: std::time::Duration::from_secs(30), fence: Some(&[]), settings: None };
     let why = claude::run(&job, &Stopper::default(), |_| {}).unwrap_err();
     assert!(why.to_string().contains("did not start"), "{why}");
     let _ = std::fs::remove_dir_all(root);
@@ -165,7 +277,7 @@ fn a_program_in_a_terminal_is_inside_the_fence() {
     let agent = Agent { name: "Stand-in".into(), program: "sh".into(), args: vec!["-c".into(), script.into(), other.to_str().unwrap().into()], ready: vec!["ready>".into()], busy: vec!["working".into()], quiet: 1, ..Agent::default() };
     let start = |agent: &Agent, fence: Option<&[PathBuf]>| {
         std::fs::write(&other, "kept").unwrap();
-        let job = Job { program: "", use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: "c", resume: false, prompt: "do it", limit: std::time::Duration::from_secs(60), fence };
+        let job = Job { program: "", use_api_key: false, folder: &copy, run_folder: &root, url: "http://localhost:9", tools: "", credential: "none", conversation: "c", resume: false, prompt: "do it", limit: std::time::Duration::from_secs(60), fence, settings: None };
         screen::run(&job, agent, &Stopper::default(), |_| {})
     };
     assert_eq!(start(&agent, Some(&[])).unwrap(), Ended::Finished(String::new()));

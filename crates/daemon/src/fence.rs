@@ -56,11 +56,22 @@ pub fn writable(folder: &Path, more: &[PathBuf]) -> Vec<PathBuf> {
     list
 }
 
-/// The folder a copy's commits are kept in, if it lies outside the copy.
+/// The folder a copy's commits are kept in, if it lies outside the copy. The copy names it in a file that the run
+/// can change, so it counts only if the repo there knows the copy too. Otherwise a run could open any repo for its next turn.
 fn git_folder(folder: &Path) -> Option<PathBuf> {
-    let out = Command::new("git").arg("-C").arg(folder).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdin(std::process::Stdio::null()).output().ok()?;
-    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    (out.status.success() && path.is_absolute()).then_some(path)
+    let out = crate::git::command().arg("-C").arg(folder).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdin(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let repo = Path::new(String::from_utf8_lossy(&out.stdout).trim()).canonicalize().ok()?;
+    let copy = folder.canonicalize().ok()?;
+    let knows = std::fs::read_dir(repo.join("worktrees")).ok()?.flatten().any(|entry| {
+        // Holds the path of the copy's own `.git`, which newer versions of git can write as seen from here.
+        let Ok(text) = std::fs::read_to_string(entry.path().join("gitdir")) else { return false };
+        let there = entry.path().join(text.trim());
+        there.file_name().is_some_and(|name| name == ".git") && there.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == copy)
+    });
+    knows.then_some(repo)
 }
 
 /// The path as the system names it. A part that does not exist yet is kept as it is written.

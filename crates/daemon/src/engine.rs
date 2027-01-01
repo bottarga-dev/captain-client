@@ -4,7 +4,7 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, merge, now, release, repos, uuid};
+use crate::{Result, check, git, merge, now, release, repos, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -62,7 +62,7 @@ pub struct RunStatus {
     pub doing: String,
     /// The team's pages on the website, to link to.
     pub site: String,
-    /// It asked its owner something and waits for the answer.
+    /// It asked a person something and waits for the answer. It holds no worker while it waits.
     pub asking: bool,
 }
 
@@ -145,7 +145,7 @@ struct Engine {
     said: HashSet<(&'static str, String)>,
     /// Release steps in progress, by team, release, repo and step.
     releasing: HashSet<String>,
-    /// Runs whose conversation can go on, once a worker is free.
+    /// Runs whose conversation can go on, once a worker is free: after an answer, a restart or a reminder. They go ahead of new issues.
     resume: Vec<String>,
     events: Sender<Event>,
     paused: bool,
@@ -463,15 +463,25 @@ impl Engine {
 
         let id = team.connection.team().to_string();
         let sessions = answer["sessions"].as_array().cloned().unwrap_or_default();
+        let mut changed = false;
         for run in self.runs.iter().filter(|r| r.team == id).cloned().collect::<Vec<_>>() {
             let Some(theirs) = sessions.iter().find(|s| s["id"] == run.session.as_str()) else {
                 // Finished, taken back, or run out. Either way this issue is no longer ours.
                 self.drop_run(&run.session);
                 continue;
             };
+            // Captain knows whether the question is still open. A waiting run holds no worker, here or there.
+            let asking = theirs["state"] == "awaiting_input";
+            if run.asking != asking && let Some(ours) = self.runs.iter_mut().find(|r| r.session == run.session) {
+                ours.asking = asking;
+                changed = true;
+            }
             if theirs["state"] == "active" && !self.active.contains_key(&run.session) && !self.resume.contains(&run.session) {
                 self.resume.push(run.session.clone());
             }
+        }
+        if changed {
+            self.save();
         }
         if !self.paused && self.paused_until.is_none() {
             if answer["captain_run"].is_object() {
@@ -607,8 +617,13 @@ impl Engine {
                 return;
             }
         };
+        let team = self.teams[i].connection.team().to_string();
+        let attempts = issue["attempts"].as_i64().unwrap_or(0);
+        check::compare(&check::tally(&self.home, &team, &id), attempts);
         self.runs.push(Run {
-            team: self.teams[i].connection.team().to_string(),
+            plan: None,
+            attempts,
+            team,
             title: text(&issue["title"]),
             prompt: first_prompt(issue, &id, &default_branch, earlier) + &team_note(&claim["note"]).unwrap_or_default(),
             note_seen: claim["note"]["at"].as_i64().unwrap_or(0),
@@ -620,9 +635,11 @@ impl Engine {
             repo,
             folder,
             local_branch,
+            default_branch,
             started: false,
             answers_seen: 0,
             nudged: false,
+            asking: false,
             since: now(),
             turns: 0,
             running: false,
@@ -727,6 +744,7 @@ impl Engine {
                 prompt: &prompt,
                 limit,
                 fence: fence.as_deref(),
+                settings: None,
             };
             let how = claude::run(&job, &stopper, |words| {
                 let _ = events.send(Event::Doing { session: id.clone(), words });
@@ -792,14 +810,45 @@ impl Engine {
         self.drop_run(session);
     }
 
+    /// Reads how the repo is tested, once per run. A damaged file is read again at each turn, as a person may have mended it.
+    fn read_plan(&mut self, at: usize, client: &Client) {
+        let run = &self.runs[at];
+        if matches!(run.plan, Some(check::Plan::Untested | check::Plan::Run(_))) {
+            return;
+        }
+        // Without a connection, the version fetched with the copy is used.
+        let _ = git::refresh(&run.repo_path, &run.default_branch);
+        let plan = check::plan(&run.repo_path, &run.default_branch);
+        let say = |body: String| {
+            let _ = client.call("log_activity", json!({ "session": run.session, "type": "error", "body": body }), None);
+        };
+        if let check::Plan::Damaged(why) = &plan {
+            say(format!("The repo's tests cannot run, so this work cannot be handed in until it is fixed: {why}"));
+        } else if let (check::Plan::Run(_), Some(agent)) = (&plan, self.config.agent.as_ref().filter(|a| !a.program.is_empty())) {
+            // Only Claude Code asks before a tool call. Said here, so that nobody takes the work for tested.
+            say(format!("Captain does not run the repo's tests before this hand-in: {} works on the issue, and the check needs Claude Code.", if agent.name.is_empty() { "another agent program" } else { &agent.name }));
+        }
+        self.runs[at].plan = Some(plan);
+    }
+
     /// Starts or continues the conversation of a run.
     fn go_on(&mut self, session: &str) {
+        // One agent per issue: a run that has a process never gets a second one.
+        if self.active.contains_key(session) {
+            return;
+        }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let Some(team) = self.teams.iter().find(|t| t.connection.team() == self.runs[at].team) else { return };
         let (url, client) = (team.connection.url.clone(), team.client.clone());
         if self.runs[at].crashes >= CRASHES {
             let note = format!("This computer stopped {CRASHES} times in a row in the middle of this issue, so the agent did not try again. Pushed work is on the branch");
             return self.hand_back(session, note, true);
+        }
+        // A run from before this was noted gets it now.
+        if self.runs[at].default_branch.is_empty()
+            && let Some(branch) = team.branches.get(&self.runs[at].repo.to_lowercase())
+        {
+            self.runs[at].default_branch = branch.clone();
         }
         // The copy can be gone after a restart: deleted by hand, or with the whole working folder.
         let mut restored = None;
@@ -822,6 +871,11 @@ impl Engine {
                 // The next report shows what became of it.
                 Err(_) => return,
             };
+            if now["state"] == "awaiting_input" {
+                // Still a question without an answer. It goes on when Captain says the answer is there.
+                self.runs[at].asking = true;
+                return self.save();
+            }
             let answers = now["answers"].as_array().cloned().unwrap_or_default();
             // A note the team wrote for every agent since this one last read it.
             let note = (now["note"]["at"].as_i64().unwrap_or(0) > self.runs[at].note_seen).then(|| team_note(&now["note"])).flatten();
@@ -852,6 +906,7 @@ impl Engine {
                 _ => next,
             }
         };
+        self.read_plan(at, &client);
         let run = self.runs[at].clone();
         let run_folder = match self.home.run_folder(session) {
             Ok(folder) => folder,
@@ -860,8 +915,25 @@ impl Engine {
                 return;
             }
         };
+        // Claude Code asks this program before the agent's hand-in goes through, and the repo's tests run then.
+        let settings = match check::settings(session, run.plan.as_ref()) {
+            Ok(settings) => settings,
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
+        // The check runs inside the fence like all the agent starts, and keeps its count in this one folder of Captain's.
+        let checks = match check::open_folder(&self.home, &run.team, &run.issue) {
+            Ok(folder) => folder,
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
         // Saved before the agent starts, so that a Captain which dies now knows at its next start that a turn was under way.
         self.runs[at].started = true;
+        self.runs[at].asking = false;
         self.runs[at].running = true;
         self.runs[at].interrupted = false;
         self.save();
@@ -869,7 +941,10 @@ impl Engine {
         self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
-        let fence = self.config.fence();
+        let fence = self.config.fence().map(|mut more| {
+            more.push(checks);
+            more
+        });
         // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
         let agent = self.config.agent.clone().filter(|a| !a.program.is_empty());
         std::thread::spawn(move || {
@@ -886,6 +961,7 @@ impl Engine {
                 prompt: &prompt,
                 limit,
                 fence: fence.as_deref(),
+                settings: Some(&settings),
             };
             let tell = |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
@@ -928,11 +1004,18 @@ impl Engine {
                 if handed_over && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
+                } else if let Ok(why) = std::fs::read_to_string(check::gave_up_file(&check::folder(&self.home, &self.runs[at].team, &issue))) {
+                    // The check before the hand-in gave the issue back itself, after the last failed try.
+                    self.watcher.notice(Notice::Failed { issue, title, why });
                 }
                 return self.drop_run(session);
             }
         };
         if state == "awaiting_input" {
+            // The conversation, the copy of the repo and what was answered so far stay in the run. Its worker is free
+            // from here on, and the answer brings the run back ahead of new issues.
+            self.runs[at].asking = true;
+            self.save();
             self.said.insert(("question", issue.clone()));
             return self.watcher.notice(Notice::Question { issue, title });
         }
@@ -993,6 +1076,16 @@ impl Engine {
         }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let run = self.runs.remove(at);
+        // What Captain counts now is what a later claim is compared with, to see whether a person allowed new tries.
+        let tally = check::tally(&self.home, &run.team, &run.issue);
+        if tally.exists()
+            && let Some(team) = self.teams.iter().find(|t| t.connection.team() == run.team)
+            && let Ok(issue) = team.client.call("get_issue", json!({ "issue": run.issue }), None)
+            && let Some(attempts) = issue["attempts"].as_i64()
+        {
+            check::compare(&tally, attempts);
+        }
+        check::close_folder(&self.home, &run.team, &run.issue);
         if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch, &run.issue).unwrap_or(false) {
             self.kept.push(run.folder.display().to_string());
         }
@@ -1047,9 +1140,9 @@ impl Engine {
                 title: r.title.clone(),
                 repo: r.repo.clone(),
                 since: active.map_or(r.since, |a| a.since),
-                doing: active.map_or("Waiting".into(), |a| a.doing.clone()),
+                doing: active.map_or(if r.asking { "Waiting for an answer" } else { "Waiting for a free worker" }.into(), |a| a.doing.clone()),
                 site: team.map(|t| format!("{}/t/{}", t.connection.url, t.connection.slug)).unwrap_or_default(),
-                asking: active.is_none() && r.started && !self.resume.contains(&r.session) && team.is_some_and(|t| t.known),
+                asking: active.is_none() && r.asking,
             }
         };
         let status = Status {
