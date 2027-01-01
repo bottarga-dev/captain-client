@@ -1,5 +1,6 @@
 //! Starts Claude Code on one issue and reads what it reports.
 
+use crate::usage::{Report, Window};
 use crate::{Result, now};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -63,6 +64,14 @@ impl Stopper {
     }
 }
 
+/// What a run tells while it goes on.
+pub enum Heard {
+    /// A few words about what the agent is doing.
+    Doing(String),
+    /// How much of the subscription's limit is used.
+    Limits(Report),
+}
+
 /// What the lines of one run add up to.
 #[derive(Default)]
 struct Story {
@@ -73,9 +82,21 @@ struct Story {
     category: String,
     limit_until: Option<i64>,
     limited: bool,
+    /// How much of the subscription's limit is used, as last reported and not passed on yet.
+    windows: Vec<Window>,
+    /// The windows the run has named so far, by its own model or a subagent's.
+    named: Vec<String>,
+    /// Whether the last report listed every window that counts for its model.
+    whole: bool,
 }
 
 impl Story {
+    /// What the last line told about the limit, once.
+    fn report(&mut self) -> Option<Report> {
+        let windows = std::mem::take(&mut self.windows);
+        (!windows.is_empty()).then(|| Report { windows, named: self.whole.then(|| self.named.clone()) })
+    }
+
     /// Takes in one line, and gives back a few words for the display if it says what the agent is doing.
     fn hear(&mut self, line: &Value) -> Option<String> {
         match line["type"].as_str()? {
@@ -100,6 +121,13 @@ impl Story {
                 let info = &line["rate_limit_info"];
                 self.limited = info["status"] == "rejected";
                 self.limit_until = info["resetsAt"].as_i64().map(|s| s * 1000);
+                self.windows = crate::usage::windows(info);
+                self.whole = info["unifiedWindows"].is_object();
+                for window in &self.windows {
+                    if !self.named.contains(&window.name) {
+                        self.named.push(window.name.clone());
+                    }
+                }
                 None
             }
             "result" => {
@@ -164,7 +192,7 @@ pub fn find() -> String {
 }
 
 /// Runs one turn of the conversation and waits for it to end.
-pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Result<Ended> {
+pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Heard)) -> Result<Ended> {
     let connection = job.run_folder.join("captain-mcp.json");
     crate::store::write(
         &connection,
@@ -232,7 +260,10 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
                     let _ = log.write_all(&line).and_then(|_| log.write_all(b"\n"));
                 }
                 if let Some(words) = serde_json::from_slice(&line).ok().and_then(|line| story.hear(&line)) {
-                    progress(words);
+                    progress(Heard::Doing(words));
+                }
+                if let Some(report) = story.report() {
+                    progress(Heard::Limits(report));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -430,6 +461,26 @@ mod tests {
         let warning = json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed_warning", "resetsAt": reset } });
         let fine = json!({ "type": "result", "is_error": false, "result": "ok" });
         assert_eq!(story(&[warning, fine], true), Ended::Finished("ok".into()));
+    }
+
+    #[test]
+    fn a_run_passes_on_how_much_of_the_limit_is_used() {
+        let mut story = Story::default();
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "resetsAt": 1_798_790_400, "rateLimitType": "seven_day", "unifiedWindows": { "seven_day": { "utilization": 0.86, "resetsAt": 1_798_790_400, "status": "allowed" } } } }));
+        let week = Window { name: "seven_day".into(), share: 0.86, resets_at: 1_798_790_400_000 };
+        assert_eq!(story.report(), Some(Report { windows: vec![week], named: Some(vec!["seven_day".into()]) }));
+        // Passed on once.
+        assert_eq!(story.report(), None);
+        // What the run named stays named when a subagent on another model reports less.
+        let fable = json!({ "utilization": 0.9, "resetsAt": 1_798_790_400 });
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "unifiedWindows": { "seven_day": fable, "seven_day_overage_included": fable } } }));
+        story.report();
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "unifiedWindows": { "seven_day": fable } } }));
+        assert_eq!(story.report().unwrap().named, Some(vec!["seven_day".into(), "seven_day_overage_included".into()]));
+        // A line with one window does not say which others count.
+        story.hear(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed_warning", "resetsAt": 1_798_790_400, "rateLimitType": "five_hour", "utilization": 0.9 } }));
+        assert_eq!(story.report().unwrap().named, None);
+        assert!(!story.limited);
     }
 
     #[test]

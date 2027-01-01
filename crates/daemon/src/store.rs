@@ -21,6 +21,8 @@ pub struct Config {
     /// GitHub's program, which merges approved pull requests. Empty means `gh`.
     #[serde(default)]
     pub gh: Option<String>,
+    /// The share of the subscription's limit, in percent, at which no new work starts. Empty means 85.
+    pub hold_at: Option<u32>,
     /// Another agent program that works on issues in place of Claude Code. It runs in a terminal of its own,
     /// and Captain reads its screen. Normally empty.
     #[serde(default)]
@@ -60,6 +62,10 @@ pub struct Agent {
 }
 
 impl Config {
+    /// The share of the limit, in percent, at which new work waits.
+    pub fn hold_at(&self) -> u32 {
+        self.hold_at.unwrap_or(85).clamp(1, 100)
+    }
     /// The working folder: the one the person chose, or `Captain` in their home folder.
     pub fn workspace(&self) -> PathBuf {
         self.folder.clone().or_else(|| std::env::home_dir().map(|home| home.join("Captain"))).unwrap_or_else(|| PathBuf::from("Captain"))

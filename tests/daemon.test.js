@@ -209,6 +209,15 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
   await until("it goes on after a restart", async () => (await status(again)) === "in_review");
   assert.equal(pushed(again), "continued");
 
+  // Near the limit no new work starts, the running agent finishes, and work goes on by itself when the limit starts again.
+  const near = await add("Near");
+  await until("the machine holds new work", async () => (await machine()).problem === "Holding new work, near the limit");
+  const waits = await add("Easy");
+  await until("the running agent finishes", async () => (await status(near)) === "in_review");
+  if ((await machine()).problem) assert.equal(await status(waits), "todo");
+  await until("work goes on by itself", async () => (await status(waits)) === "in_review");
+  assert.equal((await machine()).problem, null);
+
   // Killing the daemon leaves its agent running with nobody listening. The next start stops that agent,
   // and continues the same issue in the same conversation, without Captain ever seeing the issue let go.
   const runOf = (n) => JSON.parse(readFileSync(join(home, "runs.json"), "utf8")).find((r) => r.issue === `DR-${n}`);

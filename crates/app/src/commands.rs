@@ -40,6 +40,8 @@ pub struct Look {
     checkouts: Vec<String>,
     repos: Vec<Repo>,
     quiet: Vec<Kind>,
+    /// The share of the subscription's limit, in percent, at which new work waits.
+    hold_at: u32,
     address: Option<String>,
     /// The code of a sign-in that waits for approval on the website, and the page to enter it on from another device.
     signing_in: Option<String>,
@@ -81,6 +83,7 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         checkouts: setup::checkouts(&config.workspace()),
         repos: config.repos.iter().map(|r| Repo { name: r.name.clone(), folder: r.path.display().to_string() }).collect(),
         quiet: choices.quiet.into_iter().collect(),
+        hold_at: config.hold_at(),
         address: choices.address,
         signing_in: sign_in.as_ref().map(|s| s.code.clone()),
         sign_in_page: sign_in.map(|s| s.anywhere),
@@ -202,6 +205,14 @@ pub fn choose_folder(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
 #[tauri::command]
 pub fn remove_repo(app: AppHandle, captain: State<Captain>, name: String) -> Answer<Look> {
     setup::remove_repo(&captain.home, &name)?;
+    captain.tell(Event::Reload);
+    see(&app, &captain)
+}
+
+/// The share of the subscription's limit at which no new work starts.
+#[tauri::command]
+pub fn hold_at(app: AppHandle, captain: State<Captain>, percent: u32) -> Answer<Look> {
+    setup::set_hold_at(&captain.home, percent)?;
     captain.tell(Event::Reload);
     see(&app, &captain)
 }

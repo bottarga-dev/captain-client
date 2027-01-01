@@ -110,6 +110,13 @@ if (title === "Hopeless") rmSync(".captain.json", { force: true });
 if (title === "Hopeless") for (let i = 1; i < 10; i++) await finish(`broken ${i} ${Date.now()}`);
 if (title === "Forgetful") resumed ? await finish("reminded") : end("I think I am done");
 if (title === "Slow") resumed ? await finish("continued") : await new Promise((r) => setTimeout(r, 60_000));
+if (title === "Near") {
+  // Most of the 5-hour limit is used, and it starts again in a few seconds. The agent itself goes on and finishes.
+  const resetsAt = Math.floor(Date.now() / 1000) + 12;
+  say({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt, rateLimitType: "five_hour", unifiedWindows: { five_hour: { utilization: 0.9, resetsAt, status: "allowed_warning" } } } });
+  await new Promise((r) => setTimeout(r, 4000));
+  await finish("near");
+}
 if (title === "Limit") {
   say({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: Math.floor(Date.now() / 1000) + 3600 } });
   say({ type: "result", subtype: "success", is_error: true, result: "You have reached your limit" });

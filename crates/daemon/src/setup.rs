@@ -40,6 +40,17 @@ pub fn disconnect(home: &Home, team: &str) -> Result<()> {
     home.save_config(&config)
 }
 
+/// Sets the share of the subscription's limit, in percent, at which no new work starts.
+pub fn set_hold_at(home: &Home, percent: u32) -> Result<u32> {
+    if !(50..=100).contains(&percent) {
+        return Err("Choose a share between 50 and 100 percent".into());
+    }
+    let mut config = home.config()?;
+    config.hold_at = Some(percent);
+    home.save_config(&config)?;
+    Ok(percent)
+}
+
 /// Chooses the one folder agents work in. Repos are fetched into it, and runs get their copies there.
 /// Work already under way stays where it is.
 pub fn set_folder(home: &Home, folder: &Path) -> Result<std::path::PathBuf> {
