@@ -62,6 +62,20 @@ pub fn prepare(repo: &Path, folder: &Path, local_branch: &str, issue: &str, defa
     Ok(found)
 }
 
+/// Makes the copy of a run again after it was removed, at the same place, so that its conversation can go on there.
+/// It starts from the run's own branch if the repo still has it, which keeps commits that were never pushed.
+/// Says what it started from.
+pub fn restore(repo: &Path, folder: &Path, local_branch: &str, issue: &str, default_branch: Option<&str>) -> Result<&'static str> {
+    let _ = git(repo, &["worktree", "prune"]);
+    if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{local_branch}")]).is_err() {
+        let earlier = prepare(repo, folder, local_branch, issue, default_branch.ok_or("Its repo is no longer linked to the team")?)?;
+        return Ok(if earlier { "the work you pushed" } else { "the default branch, because nothing was pushed" });
+    }
+    std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(|e| e.to_string())?;
+    git(repo, &["worktree", "add", "--quiet", folder.to_str().ok_or("The folder name is not plain text")?, local_branch])?;
+    Ok("your last commit")
+}
+
 /// A copy of the repo at one commit of a pull request, for a reviewer to read. Nothing is committed in it.
 pub fn review_copy(repo: &Path, folder: &Path, branch: &str, head: &str) -> Result<()> {
     // Both come from Captain and end up in a command, so they must look like what they are.
@@ -80,11 +94,15 @@ pub fn remove_review_copy(repo: &Path, folder: &Path) {
 }
 
 /// Removes the copy, but only if everything in it is also on GitHub. Says whether it was removed.
-pub fn clean_up(repo: &Path, folder: &Path, local_branch: &str) -> Result<bool> {
+pub fn clean_up(repo: &Path, folder: &Path, local_branch: &str, issue: &str) -> Result<bool> {
     if !folder.exists() {
         let _ = git(repo, &["worktree", "prune"]);
         return Ok(true);
     }
+    // A repo that Captain fetched itself does not note what a push sent, so GitHub is asked what it has of the issue.
+    // If it cannot be reached or the branch is gone, what the repo knows already decides.
+    let branch = remote_branch(issue);
+    let _ = git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
     let changed = !git(folder, &["status", "--porcelain"])?.is_empty();
     let pushed = !git(folder, &["branch", "--remotes", "--contains", "HEAD"])?.is_empty();
     if changed || !pushed {

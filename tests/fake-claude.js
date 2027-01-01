@@ -10,7 +10,11 @@ const prompt = readFileSync(0, "utf8"), resumed = args.includes("--resume");
 const conversation = after(resumed ? "--resume" : "--session-id");
 const { url, headers } = JSON.parse(readFileSync(after("--mcp-config"), "utf8")).mcpServers.captain;
 const memory = join(process.env.CAPTAIN_HOME, `conversation-${conversation}`);
-if (resumed !== existsSync(memory)) throw new Error("No conversation found");
+if (resumed !== existsSync(memory)) {
+  // As Claude Code says it: one line, and nothing on the output.
+  console.error(`No conversation found with session ID: ${conversation}`);
+  process.exit(1);
+}
 appendFileSync(memory, prompt + "\n");
 if (process.env.ANTHROPIC_API_KEY) throw new Error("The API key must not reach the agent");
 
