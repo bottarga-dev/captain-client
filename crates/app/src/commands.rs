@@ -52,6 +52,13 @@ pub struct Look {
     at_login: bool,
     /// Claude Code was found on this computer.
     claude: bool,
+    /// How many issues the person lets this computer work on at once. 0 means as many as the team allows.
+    sessions: usize,
+    /// The other agent program: its name, whether it is on this computer, and how many sessions go to it.
+    /// No number means all of them.
+    agent: String,
+    agent_found: bool,
+    agent_sessions: Option<usize>,
     trouble: Option<String>,
     version: &'static str,
     now: i64,
@@ -72,6 +79,9 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
     // Each lock is taken and let go in a statement of its own. Two locks of one mutex inside the literal below
     // would wait on each other for ever, and this runs on the main thread.
     let sign_in = captain.sign_in.lock().unwrap().clone();
+    // Codex is offered when the person has described no program of their own.
+    let described = config.agent.as_ref().is_some_and(|a| !a.program.is_empty());
+    let agent = config.agent.clone().filter(|_| described).unwrap_or_else(store::Agent::codex);
     Ok(Look {
         mood,
         words,
@@ -89,6 +99,10 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         notification_problem: crate::notify::failure(),
         at_login: app.autolaunch().is_enabled().unwrap_or(false),
         claude: found_claude(config.claude.as_deref()),
+        sessions: config.sessions,
+        agent_found: found_claude(Some(agent.program.as_str())),
+        agent: if agent.name.is_empty() { agent.program } else { agent.name },
+        agent_sessions: if described { config.agent_sessions } else { Some(0) },
         trouble: captain.trouble.lock().unwrap().clone(),
         version: env!("CARGO_PKG_VERSION"),
         now: now(),
@@ -202,6 +216,19 @@ pub fn choose_folder(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
 #[tauri::command]
 pub fn remove_repo(app: AppHandle, captain: State<Captain>, name: String) -> Answer<Look> {
     setup::remove_repo(&captain.home, &name)?;
+    captain.tell(Event::Reload);
+    see(&app, &captain)
+}
+
+/// Sets how many issues this computer works on at once, and how many of those go to the other agent program.
+#[tauri::command]
+pub fn set_sessions(app: AppHandle, captain: State<Captain>, sessions: Option<usize>, agent_sessions: Option<usize>) -> Answer<Look> {
+    if let Some(sessions) = sessions {
+        setup::set_sessions(&captain.home, sessions)?;
+    }
+    if let Some(agent_sessions) = agent_sessions {
+        setup::set_agent_sessions(&captain.home, agent_sessions)?;
+    }
     captain.tell(Event::Reload);
     see(&app, &captain)
 }
