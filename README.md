@@ -44,24 +44,40 @@ Issues can go to another agent program in place of Claude Code. Such programs pr
 "agent": {
   "name": "Codex",
   "program": "codex",
-  "args": ["-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
-  "resume": ["resume", "--last", "-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
+  "args": [
+    "--sandbox", "workspace-write", "--ask-for-approval", "never",
+    "--add-dir", "{git_copy}", "--add-dir", "{git}/objects", "--add-dir", "{git}/refs", "--add-dir", "{git}/logs",
+    "-c", "sandbox_workspace_write.network_access=true",
+    "-c", "projects={\"{folder}\"={trust_level=\"trusted\"}}",
+    "-c", "mcp_servers.captain.url=\"{url}\"",
+    "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"",
+    "-c", "mcp_servers.captain.default_tools_approval_mode=\"approve\"",
+    "{prompt}"
+  ],
   "ready": ["Ask Codex"],
   "busy": ["esc to interrupt"],
   "limit": ["usage limit"],
   "sign_in": ["Sign in"],
-  "asks": ["Allow command"],
+  "asks": ["Allow command", "trust these files"],
   "quiet": 5
 }
 ```
 
 - `{prompt}` is the task, `{url}` the address of Captain's tools (MCP over HTTP) and `{mcp_config}` a file that names them the way Claude Code reads it. A program whose arguments have no `{prompt}` gets the task pasted into its terminal once it waits for input.
+- `{folder}` is the agent's copy of the repo. The copy is a git worktree, so git writes outside it: `{git}` is the folder of the repo the copy was made from, and `{git_copy}` the folder inside it that holds the copy's own state. A program that fences itself in needs these to commit.
 - The credential for Captain's tools is in the program's environment as `CAPTAIN_TOKEN`, to send as a bearer token. It is never put in an argument, where other programs on the computer could read it.
 - A turn is over when the screen shows one of the `ready` words, none of the `busy` words, and has not changed for `quiet` seconds. `limit`, `sign_in` and `asks` end the turn the way the same trouble does with Claude Code. Words the program only shows back from the issue do not count.
 - `resume` holds the arguments for a later turn of the same issue. Leave it out and every turn starts anew and is told the whole issue again.
 - What is on the screen stays on this computer, in the run's `screen.log`. Captain hears only "Starting" and "Working".
 
-The example above is a starting point and has not been run against Codex itself: check the words against what your version shows, and give the program whatever permission settings you want it to work under. Captains, the reviewer and release runs still use Claude Code.
+The example above ran an issue to the end with Codex 0.180.0 on a Mac, on 1 January 2027: Codex changed a file, committed, pushed and called `finish_issue`. Each setting is there because the run stopped without it:
+
+- `projects={...}` marks the copy as trusted. Without it Codex asks "Trust this folder?" at every start and waits. If it still asks, `asks` ends the turn and the issue is given back with the reason.
+- The four `--add-dir` let git commit from inside Codex's sandbox, which otherwise keeps git's folders read-only. `network_access` lets it push.
+- `default_tools_approval_mode` lets Codex call Captain's tools. With approvals off it refuses them otherwise.
+- There is no `resume` on purpose. `codex resume --last` continues the newest conversation on the computer, which is another issue's when several agents work at once.
+
+Only one turn was tried: a question to a person, a sent-back issue and a usage limit were not. Check the words against what your version shows. Captains, the reviewer and release runs still use Claude Code.
 
 ### Restarts and updates
 

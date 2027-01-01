@@ -74,9 +74,14 @@ fn look(agent: &Agent, screen: &str, prompt: &str, still: Duration) -> Seen {
     if ready && find(&agent.busy).is_none() && still >= quiet { Seen::Waiting } else { Seen::Working }
 }
 
-/// Puts the prompt, the address of Captain's tools and the file that names them into one argument.
-fn fill(text: &str, prompt: &str, url: &str, mcp_config: &str) -> String {
-    text.replace("{url}", url).replace("{mcp_config}", mcp_config).replace("{prompt}", prompt)
+/// Puts the prompt, the address of Captain's tools, the file that names them and the run's folders into one
+/// argument. The prompt goes in last, so that such words in an issue stay as they are.
+fn fill(text: &str, prompt: &str, url: &str, mcp_config: &str, folders: &[(&str, String)]) -> String {
+    let mut text = text.replace("{url}", url).replace("{mcp_config}", mcp_config);
+    for (name, folder) in folders {
+        text = text.replace(name, folder);
+    }
+    text.replace("{prompt}", prompt)
 }
 
 /// What a terminal answers when a program asks where the cursor is or what kind of terminal it is. Programs
@@ -102,7 +107,15 @@ pub fn run(job: &Job, agent: &Agent, stopper: &Stopper, mut progress: impl FnMut
     let template = if job.resume && !agent.resume.is_empty() { &agent.resume } else { &agent.args };
     // A program that takes its prompt as an argument has it from the start. Any other gets it typed in.
     let typed = !template.iter().chain(agent.env.values()).any(|a| a.contains("{prompt}"));
-    let fill = |text: &String| fill(text, job.prompt, &url, &connection.to_string_lossy());
+    // A copy is a git worktree: git writes its commits outside it, in the folder of the repo it was made from,
+    // and keeps the copy's own state in one more folder there. A program that fences itself in cannot commit
+    // until it is told these, so they can be named in its arguments.
+    let git = |what: &str| {
+        let asked = std::process::Command::new("git").arg("-C").arg(job.folder).args(["rev-parse", "--path-format=absolute", what]).output();
+        asked.ok().filter(|o| o.status.success()).map_or_else(|| job.folder.to_string_lossy().into_owned(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let folders = [("{folder}", job.folder.to_string_lossy().into_owned()), ("{git_copy}", git("--absolute-git-dir")), ("{git}", git("--git-common-dir"))];
+    let fill = |text: &String| fill(text, job.prompt, &url, &connection.to_string_lossy(), &folders);
 
     let pair = native_pty_system().openpty(PtySize { rows: ROWS, cols: COLUMNS, pixel_width: 0, pixel_height: 0 }).map_err(|e| format!("No terminal for {name}: {e}"))?;
     let mut command = CommandBuilder::new(&agent.program);
@@ -278,7 +291,9 @@ mod tests {
 
     #[test]
     fn a_program_gets_its_task_and_its_questions_answered() {
-        assert_eq!(fill("--url={url} {mcp_config} {prompt}", "do it", "https://c/mcp", "/r/m.json"), "--url=https://c/mcp /r/m.json do it");
+        let folders = [("{folder}", "/w".to_string()), ("{git_copy}", "/g/worktrees/w".to_string()), ("{git}", "/g".to_string())];
+        assert_eq!(fill("--url={url} {mcp_config} {prompt}", "do it", "https://c/mcp", "/r/m.json", &folders), "--url=https://c/mcp /r/m.json do it");
+        assert_eq!(fill("{folder} {git_copy} {git}/refs {prompt}", "keep {folder}", "", "", &folders), "/w /g/worktrees/w /g/refs keep {folder}");
         assert_eq!(answers(b"\x1b[?25l\x1b[6n", (4, 9)), b"\x1b[5;10R");
         assert_eq!(answers(b"\x1b[c", (0, 0)), b"\x1b[?1;2c");
         assert!(answers(b"plain words", (0, 0)).is_empty());
