@@ -25,6 +25,13 @@ pub struct Config {
     /// and Captain reads its screen. Normally empty.
     #[serde(default)]
     pub agent: Option<Agent>,
+    /// The most issues this computer works on at once. 0 means as many as the team allows it. The team's
+    /// number, from the website's Machines page, stays the upper limit.
+    #[serde(default)]
+    pub sessions: usize,
+    /// How many of those sessions go to the other agent program; the rest stay with Claude Code. Empty means all of them.
+    #[serde(default)]
+    pub agent_sessions: Option<usize>,
 }
 
 /// An agent program with no output a program can read. Captain starts it in a terminal and tells from the
@@ -57,6 +64,46 @@ pub struct Agent {
     pub asks: Vec<String>,
     /// How many seconds the screen must stay as it is before the program counts as waiting. Zero means five.
     pub quiet: u64,
+}
+
+impl Agent {
+    /// The settings that ran an issue to the end with Codex 0.180.0. The README says why each one is there.
+    pub fn codex() -> Agent {
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        Agent {
+            name: "Codex".into(),
+            program: "codex".into(),
+            args: words(&[
+                "--sandbox", "workspace-write", "--ask-for-approval", "never",
+                "--add-dir", "{git_copy}", "--add-dir", "{git}/objects", "--add-dir", "{git}/refs", "--add-dir", "{git}/logs",
+                "-c", "sandbox_workspace_write.network_access=true",
+                "-c", "projects={\"{folder}\"={trust_level=\"trusted\"}}",
+                "-c", "mcp_servers.captain.url=\"{url}\"",
+                "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"",
+                "-c", "mcp_servers.captain.default_tools_approval_mode=\"approve\"",
+                "{prompt}",
+            ]),
+            ready: words(&["Ask Codex"]),
+            busy: words(&["esc to interrupt"]),
+            limit: words(&["usage limit"]),
+            sign_in: words(&["Sign in"]),
+            asks: words(&["Allow command", "trust these files"]),
+            quiet: 5,
+            ..Agent::default()
+        }
+    }
+}
+
+impl Config {
+    /// The other agent program, if one is set and any session may go to it.
+    pub fn other(&self) -> Option<&Agent> {
+        self.agent.as_ref().filter(|a| !a.program.is_empty() && self.agent_sessions != Some(0))
+    }
+
+    /// How many issues this computer works on at once, when the team allows it `allowed`.
+    pub fn at_once(&self, allowed: usize) -> usize {
+        if self.sessions == 0 { allowed } else { allowed.min(self.sessions) }
+    }
 }
 
 impl Config {
@@ -97,6 +144,10 @@ pub struct Repo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub session: String,
+    /// Which program works on it: "claude", or "other" for the agent program in the config. A run keeps its
+    /// program for all its turns. Empty in runs from before this was chosen per run, which go by the config.
+    #[serde(default)]
+    pub tool: String,
     pub team: String,
     pub issue: String,
     pub title: String,

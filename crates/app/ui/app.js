@@ -281,6 +281,28 @@ function toggle(label, hint, on, fn) {
     el("div", { class: "grow" }, el("div", { class: "label" }, label), hint && sub(hint, "wrap")), el("span", { class: "knob" }));
 }
 
+// A number with a button to each side.
+function stepper(label, hint, value, least, most, fn) {
+  const step = (by, name) => el("button", { class: "step", "aria-label": name + " " + label.toLowerCase(), disabled: by < 0 ? value <= least : value >= most, on: { click: () => fn(value + by) } }, by < 0 ? "\u2212" : "+");
+  return el("div", { class: "row" }, el("div", { class: "grow" }, el("div", { class: "label" }, label), hint && sub(hint, "wrap")),
+    step(-1, "Fewer"), el("div", { class: "count", "aria-live": "polite" }, String(value)), step(1, "More"));
+}
+
+// How many issues at once, and how many of them another agent program works on in place of Claude Code.
+function agents() {
+  const allowed = look.status.allowed || look.status.workers || 1;
+  const sessions = Math.min(look.sessions || allowed, allowed);
+  const other = Math.min(look.agent_sessions ?? sessions, sessions);
+  return [
+    stepper("Sessions at once", "Issues this computer works on at the same time. Your team allows it " + allowed + ", set on the Machines page of the website.", sessions, 1, allowed,
+      (n) => ask("set_sessions", { sessions: n === allowed ? 0 : n, agentSessions: look.agent_sessions == null ? null : Math.min(other, n) })),
+    stepper("Of these, with " + look.agent, other === 0 ? "Claude Code works on every issue." : other === sessions ? look.agent + " works on every issue." : "Claude Code works on the other " + (sessions - other) + ".", other, 0, sessions,
+      (n) => ask("set_sessions", { agentSessions: n })),
+    other > 0 && !look.agent_found && el("div", { class: "band bad wrap" }, look.agent + " was not found on this computer. Install it and sign in, or its issues are given back."),
+    other > 0 && sub("Issues under way keep the program they started with. Captains, the reviewer and releases always use Claude Code, and the repo's tests only run before a hand-in from Claude Code.", "wrap"),
+  ];
+}
+
 // Whether the Mac lets Captain's notifications through, which only the person can change, in System Settings.
 function allowance() {
   const state = look.notifications, off = state === "refused";
@@ -313,7 +335,7 @@ function settings() {
         NOTICES.map(([kind, label, hint]) => toggle(label, hint, !look.quiet.includes(kind), () => ask("notify", { kind, on: look.quiet.includes(kind) })))),
       sec(el("div", { class: "name" }, "On this computer"),
         toggle("Open Captain when I log in", "Agents are ready as soon as the computer is", look.at_login, () => ask("at_login", { on: !look.at_login })),
-        sub("The number of workers is set on the Machines page of the website.", "wrap")),
+        agents()),
       sec(el("div", { class: "name" }, "Teams"),
         look.teams.map((t) => el("div", { class: "row" },
           el("div", { class: "grow" }, el("div", { class: "label cut" }, t.name), sub(t.site.replace(/^https?:\/\//, ""))),

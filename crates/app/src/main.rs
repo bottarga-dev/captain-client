@@ -161,6 +161,7 @@ fn main() {
             commands::disconnect,
             commands::choose_folder,
             commands::remove_repo,
+            commands::set_sessions,
             commands::pause,
             commands::retry,
             commands::notify,

@@ -2,7 +2,7 @@
 
 use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
-use crate::store::{Config, Connection, Home, Run};
+use crate::store::{Agent, Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
 use crate::{Result, check, git, merge, now, release, repos, uuid};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,11 @@ const CRASHES: u32 = 3;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub teams: Vec<TeamStatus>,
+    /// How many issues this computer works on at once: the person's own number, within what the team allows.
     pub workers: usize,
+    /// How many the team allows it, set on the website's Machines page.
+    #[serde(default)]
+    pub allowed: usize,
     pub running: Vec<RunStatus>,
     pub waiting: Vec<RunStatus>,
     /// Paused by the person at this computer.
@@ -378,7 +382,7 @@ impl Engine {
     fn report(&self, team: &Team, stopping: bool) -> Value {
         let id = team.connection.team();
         json!({
-            "tool": self.config.agent.as_ref().filter(|a| !a.program.is_empty()).map_or("Claude Code", |a| if a.name.is_empty() { a.program.as_str() } else { a.name.as_str() }), "stopping": stopping,
+            "tool": self.tools(), "stopping": stopping,
             // This computer fetches repos itself, so it can work on every repo of the team that GitHub lets it read.
             "all_repos": true, "cannot": self.cannot(),
             "repos": self.config.repos.iter().map(|r| &r.name).collect::<Vec<_>>(),
@@ -509,8 +513,37 @@ impl Engine {
 
     fn free(&self) -> bool {
         // All teams share the workers of this computer.
-        let workers = self.teams.iter().filter(|t| !t.removed).map(|t| t.workers).max().unwrap_or(0);
-        !self.paused && self.paused_until.is_none() && self.active.len() < workers
+        !self.paused && self.paused_until.is_none() && self.active.len() < self.config.at_once(self.allowed())
+    }
+
+    /// How many issues at once the teams allow this computer.
+    fn allowed(&self) -> usize {
+        self.teams.iter().filter(|t| !t.removed).map(|t| t.workers).max().unwrap_or(0)
+    }
+
+    /// The other agent program, if this run is its to work on. A run from before programs were chosen per run goes by the config.
+    fn other(&self, run: &Run) -> Option<&Agent> {
+        self.config.other().filter(|_| run.tool != "claude")
+    }
+
+    /// Which program a new run gets: the other one while it has a session to spare, Claude Code after that.
+    fn choose(&self) -> &'static str {
+        let taken = self.runs.iter().filter(|r| self.other(r).is_some()).count();
+        match (self.config.other(), self.config.agent_sessions) {
+            (Some(_), None) => "other",
+            (Some(_), Some(most)) if taken < most => "other",
+            _ => "claude",
+        }
+    }
+
+    /// The programs that work on issues here, as the team reads them on this computer's row.
+    fn tools(&self) -> String {
+        let Some(agent) = self.config.other() else { return "Claude Code".into() };
+        let name = if agent.name.is_empty() { agent.program.as_str() } else { agent.name.as_str() };
+        match self.config.agent_sessions {
+            Some(most) if most < self.config.at_once(self.allowed()) => format!("Claude Code and {name}"),
+            _ => name.into(),
+        }
     }
 
     /// Starts work until every worker is busy: first conversations that can go on, then new issues.
@@ -617,7 +650,9 @@ impl Engine {
         let team = self.teams[i].connection.team().to_string();
         let attempts = issue["attempts"].as_i64().unwrap_or(0);
         check::compare(&check::tally(&self.home, &team, &id), attempts);
+        let tool = self.choose().to_string();
         self.runs.push(Run {
+            tool,
             plan: None,
             attempts,
             team,
@@ -819,7 +854,7 @@ impl Engine {
         };
         if let check::Plan::Damaged(why) = &plan {
             say(format!("The repo's tests cannot run, so this work cannot be handed in until it is fixed: {why}"));
-        } else if let (check::Plan::Run(_), Some(agent)) = (&plan, self.config.agent.as_ref().filter(|a| !a.program.is_empty())) {
+        } else if let (check::Plan::Run(_), Some(agent)) = (&plan, self.other(&self.runs[at])) {
             // Only Claude Code asks before a tool call. Said here, so that nobody takes the work for tested.
             say(format!("Captain does not run the repo's tests before this hand-in: {} works on the issue, and the check needs Claude Code.", if agent.name.is_empty() { "another agent program" } else { &agent.name }));
         }
@@ -896,7 +931,7 @@ impl Engine {
             };
             let next = next + &note.unwrap_or_default();
             // A program that cannot go on with its last conversation starts anew, so it is told the issue again.
-            match &self.config.agent {
+            match self.other(&self.runs[at]) {
                 Some(agent) if agent.resume.is_empty() => format!("{}\n\nYou worked on this before, in this same copy of the repo. Since then:\n\n{next}", self.runs[at].prompt),
                 _ => next,
             }
@@ -929,7 +964,7 @@ impl Engine {
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
         // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
-        let agent = self.config.agent.clone().filter(|a| !a.program.is_empty());
+        let agent = self.other(&run).cloned();
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -1128,7 +1163,8 @@ impl Engine {
         };
         let status = Status {
             teams: self.teams.iter().map(|t| t.status.clone()).collect(),
-            workers: self.teams.iter().filter(|t| !t.removed).map(|t| t.workers).max().unwrap_or(0),
+            workers: self.config.at_once(self.allowed()),
+            allowed: self.allowed(),
             running: self
                 .runs
                 .iter()

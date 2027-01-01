@@ -40,6 +40,8 @@ When an agent hands its work in, the daemon first runs that command in the agent
 
 Issues can go to another agent program in place of Claude Code. Such programs print nothing a program can read, so the daemon starts one in a terminal of its own and reads its screen. You describe the program and the words on its screen under `agent` in `~/.captain/config.json`:
 
+In the Mac app this is two numbers under Settings, On this computer. "Sessions at once" is how many issues this computer works on at the same time, up to what your team allows it on the Machines page. "Of these, with Codex" is how many of them go to the other program; Claude Code works on the rest. Choosing the first one for it writes the Codex settings below into the config, unless you described a program yourself. In `~/.captain/config.json` the two numbers are `sessions` (0 means as many as the team allows) and `agent_sessions` (leave it out and every issue goes to the other program). An issue keeps the program it started with.
+
 ```json
 "agent": {
   "name": "Codex",
