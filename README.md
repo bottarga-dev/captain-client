@@ -40,7 +40,33 @@ A tool call that Captain refused changes nothing. The tests in `crates/daemon/sr
 
 The daemon needs Claude Code 2.1.259 or newer, the first version with `--permission-prompts none`. Reports that came later, such as the time a limit ends on a retry (2.1.348), are used when they are there. A version that does not report `startup_failure_reason` for a lost conversation has the issue given back as a failed try.
 
-This is about Claude Code. Another agent program that reports nothing is watched as the next part describes.
+This is about Claude Code. Another agent program that reports nothing is watched as "Other agent programs" below describes.
+
+### Force pushes, the default branch and merges
+
+Agents are told never to push to the default branch, never to force push and never to merge. Three things stand behind that, because a script an agent writes can do any of them without anyone reading the command.
+
+- Every copy gets a `pre-push` hook. git runs it for every push from the copy, whatever program started it, and the hook refuses a push to the default branch, a force push that drops commits, and deleting a branch on GitHub. The repo's own hooks run after it as before. The hook is set for the copy alone, so your own checkout of the same repo is not touched.
+- Every run finds a stand-in for GitHub's program first on its `PATH`. It refuses `gh pr merge` and the calls of `gh api` that merge, delete a branch or move one by force, and hands everything else to the real `gh`.
+- Both stop accidents only. A run can push with `--no-verify`, which skips every hook, change its copy's git settings, call the real `gh` by its full path, or talk to GitHub without either program. The tests that run before a hand-in (below) use your login shell, which can put the real `gh` first again; the hook still holds there. What holds for every program on every computer is a rule on GitHub. So Captain asks GitHub, when it first sees a repo and from time to time after, whether the default branch forbids force pushes and requires a pull request. A repo without such a rule is named in the app, by `captain run` and `captain status`, in a notification, and on the Machines page. Add the rule in the repo under Settings, Rules; the warning goes within ten minutes.
+
+Captain asks with `gh`, so `gh` must be installed and signed in for the check. Rulesets can be read by anyone who can read the repo. The older branch protection shows its details to admins of the repo only: if the branch has one and this computer's sign-in cannot read it, Captain says nothing about that repo. The stand-in for `gh` and the hook need a Mac or Linux.
+
+### Tests before review
+
+A repo can say how it is tested, in a file named `.captain.json` at its top:
+
+```
+{ "tests": { "command": "cargo test --workspace", "attempts": 3, "minutes": 15 } }
+```
+
+When an agent hands its work in, the daemon first runs that command in the agent's copy of the repo, in your login shell. If the tests pass, the work goes on to review. If they fail, or take longer than `minutes`, the hand-in is stopped and the same agent gets the output to fix the cause. After `attempts` failed tries (3 unless the file says otherwise) the agent is stopped and the issue goes back as failed, with the last output in its note, for a person to look at. Each result is written on the issue.
+
+- The file is read from the default branch on GitHub when the run starts. A version that an agent changed or deleted on its own branch does not count until a person has merged it.
+- Only work that is committed and pushed is tested, because that is what a reviewer gets. Otherwise the agent is told to commit and push first, which is no failed try. An issue that needed no change can be handed in without a branch.
+- The failed tries are counted in a file per issue on this computer, so stopping Captain does not start the count again, and neither does an issue that is given back for another reason, such as the subscription's limit. The count ends when the tests pass, or when a person lets agents try again.
+- A repo without the file, or without a command in it, is not tested, and the issue says so. A file that is there but damaged stops the hand-in, and the agent asks a person. Once it is mended on the default branch, the answer lets the agent go on.
+- Other agent programs (below) cannot be checked this way: only Claude Code asks before it hands in. Their issues say that the tests were not run.
 
 ### Other agent programs
 
@@ -50,25 +76,41 @@ Issues can go to another agent program in place of Claude Code. Such programs pr
 "agent": {
   "name": "Codex",
   "program": "codex",
-  "args": ["-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
-  "resume": ["resume", "--last", "-c", "mcp_servers.captain.url=\"{url}\"", "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"", "{prompt}"],
+  "args": [
+    "--sandbox", "workspace-write", "--ask-for-approval", "never",
+    "--add-dir", "{git_copy}", "--add-dir", "{git}/objects", "--add-dir", "{git}/refs", "--add-dir", "{git}/logs",
+    "-c", "sandbox_workspace_write.network_access=true",
+    "-c", "projects={\"{folder}\"={trust_level=\"trusted\"}}",
+    "-c", "mcp_servers.captain.url=\"{url}\"",
+    "-c", "mcp_servers.captain.bearer_token_env_var=\"CAPTAIN_TOKEN\"",
+    "-c", "mcp_servers.captain.default_tools_approval_mode=\"approve\"",
+    "{prompt}"
+  ],
   "ready": ["Ask Codex"],
   "busy": ["esc to interrupt"],
   "limit": ["usage limit"],
   "sign_in": ["Sign in"],
-  "asks": ["Allow command"],
+  "asks": ["Allow command", "trust these files"],
   "quiet": 5
 }
 ```
 
 - `{prompt}` is the task, `{url}` the address of Captain's tools (MCP over HTTP) and `{mcp_config}` a file that names them the way Claude Code reads it. A program whose arguments have no `{prompt}` gets the task pasted into its terminal once it waits for input.
+- `{folder}` is the agent's copy of the repo. The copy is a git worktree, so git writes outside it: `{git}` is the folder of the repo the copy was made from, and `{git_copy}` the folder inside it that holds the copy's own state. A program that fences itself in needs these to commit.
 - The credential for Captain's tools is in the program's environment as `CAPTAIN_TOKEN`, to send as a bearer token. It is never put in an argument, where other programs on the computer could read it.
 - A turn is over when the screen shows one of the `ready` words, none of the `busy` words, and has not changed for `quiet` seconds. `limit`, `sign_in` and `asks` end the turn the way the same trouble does with Claude Code. Words the program only shows back from the issue do not count.
 - `resume` holds the arguments for a later turn of the same issue. Leave it out and every turn starts anew and is told the whole issue again.
 - Whether the agent asked a question or handed the issue in is never read from the screen. Captain's own record of the issue says so once the turn is over.
 - What is on the screen stays on this computer, in the run's `screen.log`. Captain hears only "Starting" and "Working".
 
-The example above is a starting point and has not been run against Codex itself: check the words against what your version shows, and give the program whatever permission settings you want it to work under. Captains, the reviewer and release runs still use Claude Code.
+The example above ran an issue to the end with Codex 0.180.0 on a Mac, on 1 January 2027: Codex changed a file, committed, pushed and called `finish_issue`. Each setting is there because the run stopped without it:
+
+- `projects={...}` marks the copy as trusted. Without it Codex asks "Trust this folder?" at every start and waits. If it still asks, `asks` ends the turn and the issue is given back with the reason.
+- The four `--add-dir` let git commit from inside Codex's sandbox, which otherwise keeps git's folders read-only. `network_access` lets it push.
+- `default_tools_approval_mode` lets Codex call Captain's tools. With approvals off it refuses them otherwise.
+- There is no `resume` on purpose. `codex resume --last` continues the newest conversation on the computer, which is another issue's when several agents work at once.
+
+Only one turn was tried: a question to a person, a sent-back issue and a usage limit were not. Check the words against what your version shows. Captains, the reviewer and release runs still use Claude Code.
 
 ### Restarts and updates
 

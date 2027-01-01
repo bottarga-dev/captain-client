@@ -154,6 +154,8 @@ function home() {
       el("span", { class: "grow wrap" }, none ? "Agents cannot start yet: no GitHub repo is linked to " + t.name + ". An admin of the team connects GitHub on its board." : t.name + ": " + t.problem),
       mine && btn(none ? "Open the board" : "Open Captain", () => open(mine, "board"))));
   }
+  // Not in the way of work, but only the person can fix it, on GitHub.
+  for (const line of s.unprotected || []) out.push(el("div", { class: "band wrap" }, line + "."));
   if (look.notifications === "refused") out.push(el("div", { class: "band row" },
     el("span", { class: "grow wrap" }, "This Mac does not show Captain's notifications, so you would miss it when an agent needs you."),
     btn("Fix", () => go("settings"))));
@@ -190,6 +192,9 @@ function home() {
       bar, used(s.usage), running,
       !running.length && el("div", { class: "empty" }, s.problem || (s.paused ? "" : "Agents start by themselves when an issue is ready for them."))));
     if (s.problem && running.length) scroll.append(sec(el("div", { class: "label" }, "Something is wrong"), sub(s.problem, "wrap")));
+    // An issue that waits for a person holds no worker, so it is listed apart from the running ones.
+    if (asking.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for an answer"),
+      asking.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
     if (queued.length) scroll.append(sec(el("div", { class: "label" }, "Waiting for a free worker"),
       queued.map((run) => el("div", { class: "row" }, el("span", { class: "ring" }), sub(run.issue, ""), el("div", { class: "grow cut" }, run.title)))));
   }

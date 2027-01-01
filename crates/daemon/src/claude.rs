@@ -30,6 +30,10 @@ pub struct Job<'a> {
     pub resume: bool,
     pub prompt: &'a str,
     pub limit: Duration,
+    /// A folder that goes first on the run's `PATH`: it holds the `gh` that refuses merges.
+    pub first_on_path: Option<&'a Path>,
+    /// More settings for Claude Code, such as the check before a hand-in.
+    pub settings: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +190,7 @@ fn doing(tool: &str, input: &Value) -> String {
         "Bash" => input["description"].as_str().map_or("Running a command".into(), |d| d.chars().take(80).collect()),
         "WebSearch" | "WebFetch" => "Reading the web".into(),
         "mcp__captain__ask_human" => "Asking a question".into(),
+        "mcp__captain__finish_issue" => "Handing in the work".into(),
         t if t.starts_with(CAPTAIN) => "Reporting to Captain".into(),
         t => format!("Using {}", t.chars().take(40).collect::<String>()),
     }
@@ -210,6 +215,11 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Report)) -> Re
         &json!({ "mcpServers": { "captain": { "type": "http", "url": format!("{}/mcp{}", job.url, if job.tools.is_empty() { String::new() } else { format!("?as={}", job.tools) }), "headers": { "Authorization": format!("Bearer {}", job.credential) } } } }),
     )?;
     let mut command = Command::new(job.program);
+    if let Some(settings) = job.settings {
+        let file = job.run_folder.join("claude-settings.json");
+        crate::store::write(&file, settings)?;
+        command.arg("--settings").arg(file);
+    }
     command
         .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--permission-prompts", "none"])
         .args(["--strict-mcp-config", "--allowedTools", "mcp__captain", "--mcp-config"])
@@ -223,6 +233,9 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Report)) -> Re
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(first) = job.first_on_path {
+        command.env("PATH", crate::hooks::path(first, None));
+    }
     if !job.use_api_key {
         // With a key in the environment, runs would be billed to it instead of the subscription.
         command.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
@@ -474,7 +487,7 @@ mod tests {
     #[test]
     fn work_that_captain_accepted_is_handed_in() {
         let (reports, ended) = recorded(include_str!("reports/handed-in.jsonl"));
-        assert_eq!(reports, [Report::Doing("Using ToolSearch".into()), Report::Doing("Reporting to Captain".into()), Report::HandedIn]);
+        assert_eq!(reports, [Report::Doing("Using ToolSearch".into()), Report::Doing("Handing in the work".into()), Report::HandedIn]);
         assert!(matches!(ended, Ended::Finished(_)));
     }
 
