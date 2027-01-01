@@ -5,8 +5,8 @@
 //! After the allowed number of failed tries the issue goes back as failed, with the output, for a person to look at.
 
 use crate::api::Client;
-use crate::store::Home;
-use crate::Result;
+use crate::store::{Home, Run};
+use crate::{Result, git};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -31,16 +31,38 @@ pub struct Tests {
     pub minutes: u64,
 }
 
-/// What a copy of a repo says about its tests. Nothing, when the file or the command is missing.
-pub fn plan(folder: &Path) -> Result<Option<Tests>> {
-    let text = match std::fs::read_to_string(folder.join(FILE)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{FILE} cannot be read: {e}")),
-    };
-    let all: Value = serde_json::from_str(&text).map_err(|e| format!("{FILE} is damaged: {e}"))?;
+/// What a repo says about its tests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Plan {
+    /// The file or the command is missing, so there is nothing to run.
+    Untested,
+    Run(Tests),
+    /// The file is there and makes no sense, with the reason. That is not the same as naming no tests.
+    Damaged(String),
+}
+
+/// Reads the file from the default branch on GitHub. The agent's copy can hold a version that it, or an agent
+/// before it, changed or deleted.
+pub fn plan(repo: &Path, default_branch: &str) -> Plan {
+    match git::file_on(repo, default_branch, FILE).and_then(|text| text.map_or(Ok(None), |text| parse(&text))) {
+        Ok(Some(tests)) => Plan::Run(tests),
+        Ok(None) => Plan::Untested,
+        Err(why) => Plan::Damaged(format!("{FILE} on the branch {default_branch} cannot be used: {why}")),
+    }
+}
+
+fn parse(text: &str) -> Result<Option<Tests>> {
+    let all: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let tests = &all["tests"];
-    let command = tests["command"].as_str().unwrap_or_default().trim();
+    if !all.is_object() || !(tests.is_object() || tests.is_null()) {
+        return Err("it does not have the form { \"tests\": { \"command\": \"...\" } }".into());
+    }
+    let command = match &tests["command"] {
+        Value::Null => "",
+        Value::String(command) => command.trim(),
+        _ => return Err("the command is not text".into()),
+    };
     Ok((!command.is_empty()).then(|| Tests {
         command: command.into(),
         attempts: tests["attempts"].as_u64().map_or(ATTEMPTS, |n| n.clamp(1, 10) as u32),
@@ -53,17 +75,39 @@ pub fn tally(home: &Home, team: &str, issue: &str) -> PathBuf {
     home.file("tests").join(format!("{team}-{issue}.json"))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Tally {
+    failed: u32,
+    /// The failed attempts Captain itself had counted on the issue when this was last compared.
+    attempts: i64,
+}
+
+/// Captain only lowers its own count of failed attempts when a person lets agents try again, or after a hand-in.
+/// Then the tests get all their tries again. Otherwise the count stays, also when the issue was released without a failure.
+pub fn compare(tally: &Path, attempts: i64) {
+    // A tally that cannot be read stays as it is: the next check says so.
+    let Ok(known) = crate::store::read::<Tally>(tally) else { return };
+    if attempts < known.attempts {
+        let _ = std::fs::remove_file(tally);
+    } else if known.failed > 0 {
+        let _ = crate::store::write(tally, &Tally { attempts, ..known });
+    }
+}
+
 /// Where the hand-in of a run says why it gave up, for the notification.
 pub fn gave_up_file(run_folder: &Path) -> PathBuf {
     run_folder.join("gave-up")
 }
 
 /// The settings that make Claude Code ask this program before the agent's finish_issue goes through.
-pub fn settings(session: &str, tests: Option<&Tests>) -> Result<Value> {
+pub fn settings(session: &str, plan: Option<&Plan>) -> Result<Value> {
     let program = std::env::current_exe().map_err(|e| format!("Captain cannot find its own program: {e}"))?;
     let program = program.to_str().ok_or("Captain's own folder name is not plain text")?.replace('\'', "'\\''");
-    // Claude Code stops waiting after this many seconds. The tests have their own, shorter limit.
-    let timeout = tests.map_or(1, |t| t.minutes) * 60 + 120;
+    // Claude Code stops waiting after this many seconds and lets the call through, so everything a check does must
+    // end well before: the questions to GitHub and Captain, and the tests, have shorter limits of their own.
+    let minutes = if let Some(Plan::Run(tests)) = plan { tests.minutes } else { 1 };
+    let timeout = minutes * 60 + 300;
     Ok(json!({ "hooks": { "PreToolUse": [{ "matcher": "mcp__captain__finish_issue", "hooks": [{ "type": "command", "command": format!("'{program}' check {session}"), "timeout": timeout }] }] } }))
 }
 
@@ -77,25 +121,44 @@ pub enum Verdict {
     Failed { tries: u32, output: String },
     /// That was the last allowed try.
     GaveUp { tries: u32, output: String },
+    /// What is in the copy is not what a reviewer would get, so testing it would prove nothing. Not counted.
+    NotPushed(String),
     /// The run was stopped while its tests ran. That says nothing about the work, so it is not counted.
     Stopped,
 }
 
-/// Runs the tests once and counts a failure. The count lives in the tally file and ends when the tests pass.
-pub fn judge(tests: Option<&Tests>, folder: &Path, tally: &Path, log: &Path) -> Verdict {
-    let Some(tests) = tests else { return Verdict::Skipped };
-    let failed_before: u32 = crate::store::read::<Value>(tally).ok().and_then(|t| t["failed"].as_u64()).unwrap_or(0) as u32;
+/// Runs the tests of a run once and counts a failure. The count lives in the tally file and ends when the tests pass.
+/// An error means the work could not be judged, and must not be handed in.
+pub fn judge(run: &Run, tally: &Path, log: &Path) -> Result<Verdict> {
+    let tests = match &run.plan {
+        Some(Plan::Run(tests)) => tests,
+        Some(Plan::Untested) => return Ok(Verdict::Skipped),
+        Some(Plan::Damaged(why)) => return Err(why.clone()),
+        None => return Err("It is not known how the repo is tested".into()),
+    };
     let parent = parent();
-    let Some((passed, output)) = run(&tests.command, folder, Duration::from_secs(tests.minutes * 60), log, &|| abandoned(parent)) else { return Verdict::Stopped };
+    if let Some(why) = not_pushed(run)? {
+        return Ok(Verdict::NotPushed(why));
+    }
+    let failed_before = crate::store::read::<Tally>(tally)?.failed;
+    let Some((passed, output)) = execute(&tests.command, &run.folder, Duration::from_secs(tests.minutes * 60), log, &|| abandoned(parent)) else { return Ok(Verdict::Stopped) };
     if passed {
         let _ = std::fs::remove_file(tally);
-        return Verdict::Passed { failed_before };
+        return Ok(Verdict::Passed { failed_before });
     }
     let tries = failed_before + 1;
-    let _ = std::fs::create_dir_all(tally.parent().unwrap_or(tally));
-    let _ = crate::store::write(tally, &json!({ "failed": tries }));
+    std::fs::create_dir_all(tally.parent().unwrap_or(tally)).map_err(|e| e.to_string())?;
+    crate::store::write(tally, &Tally { failed: tries, attempts: run.attempts })?;
     let output = trim(&output, KEEP);
-    if tries >= tests.attempts { Verdict::GaveUp { tries, output } } else { Verdict::Failed { tries, output } }
+    Ok(if tries >= tests.attempts { Verdict::GaveUp { tries, output } } else { Verdict::Failed { tries, output } })
+}
+
+/// Compares the copy with the issue's branch on GitHub, and does not wait for GitHub forever.
+fn not_pushed(run: &Run) -> Result<Option<String>> {
+    let (send, answer) = std::sync::mpsc::channel();
+    let run = run.clone();
+    std::thread::spawn(move || send.send(git::not_handed_in(&run.repo_path, &run.folder, &run.issue, &run.default_branch)));
+    answer.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| Err("GitHub did not answer within a minute".into()))
 }
 
 /// Set when this program is asked to end, which is how the daemon stops a run.
@@ -131,7 +194,7 @@ fn parent() -> u32 {
 
 /// Runs the command in the folder, as the person's own shell would. Gives back whether it passed, and what it printed.
 /// Gives back nothing when `abandoned` says the run was stopped meanwhile; the tests are stopped with it.
-fn run(command: &str, folder: &Path, limit: Duration, log: &Path, abandoned: &dyn Fn() -> bool) -> Option<(bool, String)> {
+fn execute(command: &str, folder: &Path, limit: Duration, log: &Path, abandoned: &dyn Fn() -> bool) -> Option<(bool, String)> {
     let output = || String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
     let both = File::create(log).and_then(|out| Ok((out.try_clone()?, out)));
     let Ok((out, err)) = both else { return Some((false, format!("The output of the tests cannot be kept in {}", log.display()))) };
@@ -229,9 +292,9 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
     let client = Client::new(connection);
     let say = |kind: &str, body: String| client.call("log_activity", json!({ "session": session, "type": kind, "body": body }), None);
     let run_folder = home.run_folder(session)?;
-    let verdict = judge(run.tests.as_ref(), &run.folder, &tally(home, &run.team, &run.issue), &run_folder.join("tests.log"));
-    let command = run.tests.as_ref().map(|t| t.command.as_str()).unwrap_or_default();
-    let cap = run.tests.as_ref().map_or(ATTEMPTS, |t| t.attempts);
+    let tally = tally(home, &run.team, &run.issue);
+    let verdict = judge(&run, &tally, &run_folder.join("tests.log"))?;
+    let (command, cap) = if let Some(Plan::Run(tests)) = &run.plan { (tests.command.as_str(), tests.attempts) } else { ("", ATTEMPTS) };
     Ok(match verdict {
         Verdict::Skipped => {
             let _ = say("action", format!("No tests were run before the hand-in: the repo names no test command in {FILE}."));
@@ -241,6 +304,14 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
             let after = if failed_before == 0 { String::new() } else { format!(", after {failed_before} failed {}", if failed_before == 1 { "try" } else { "tries" }) };
             let _ = say("action", format!("The tests passed before the hand-in{after}: `{command}`"));
             0
+        }
+        Verdict::NotPushed(why) => {
+            eprintln!(
+                "Captain did not run the repo's tests, because your copy is not what a reviewer would get. {why}\n\n\
+                 Commit what belongs to the work, remove or ignore what does not, and push with: git push origin HEAD:refs/heads/{}. Then call finish_issue again. This did not count as a failed try.",
+                git::remote_branch(&run.issue)
+            );
+            2
         }
         // Nobody is left to read an answer. The hand-in stays refused.
         Verdict::Stopped => 2,
@@ -259,6 +330,8 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
             // `gave_up` asks Captain to stop agents on this issue until a person has looked.
             let released = client.call("release_issue", json!({ "session": session, "note": note, "failed": true, "gave_up": true }), None);
             if released.is_ok() {
+                // Captain has now counted this as well.
+                compare(&tally, run.attempts + 1);
                 let _ = std::fs::write(gave_up_file(&run_folder), &why);
             }
             // Refuses the call and ends the agent's turn.
@@ -272,106 +345,237 @@ fn hook(home: &Home, session: &str) -> Result<i32> {
 mod tests {
     use super::*;
 
-    /// An empty copy of a repo, with the files a check writes beside it.
-    struct Copy(PathBuf);
+    /// A repo on "GitHub", the daemon's clone of it and an agent's copy, with the files a check writes beside them.
+    struct Copy {
+        root: PathBuf,
+        run: Run,
+    }
+
+    fn sh(folder: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(folder).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().into()
+    }
 
     impl Copy {
-        fn new(name: &str) -> Self {
+        /// The default branch holds this test file, if any.
+        fn new(name: &str, file: Option<&str>) -> Self {
             let root = std::env::temp_dir().join(format!("captain-check-{name}-{}", crate::uuid()));
-            std::fs::create_dir_all(root.join("repo")).unwrap();
-            Self(root)
+            let (github, clone) = (root.join("github"), root.join("clone"));
+            std::fs::create_dir_all(&github).unwrap();
+            sh(&github, &["init", "-q", "--bare", "-b", "main"]);
+            sh(&root, &["clone", "-q", github.to_str().unwrap(), "clone"]);
+            std::fs::write(clone.join("readme.md"), "hello").unwrap();
+            if let Some(text) = file {
+                std::fs::write(clone.join(FILE), text).unwrap();
+            }
+            sh(&clone, &["add", "-A"]);
+            sh(&clone, &["commit", "-qm", "first"]);
+            sh(&clone, &["push", "-q", "origin", "HEAD:main"]);
+            let run: Run = serde_json::from_value(json!({
+                "session": "s1", "team": "t", "issue": "CAP-1", "title": "", "repo": "acme/web", "repo_path": clone, "folder": root.join("copy"), "local_branch": "local-1",
+                "claim_token": "", "conversation": "", "prompt": "", "started": true, "answers_seen": 0, "nudged": false, "since": 0, "default_branch": "main"
+            }))
+            .unwrap();
+            let mut copy = Self { root, run };
+            copy.claim(0);
+            copy
         }
-        fn judge(&self, tests: Option<&Tests>) -> Verdict {
-            judge(tests, &self.0.join("repo"), &self.0.join("tally/t-CAP-1.json"), &self.0.join("tests.log"))
+        /// What the daemon does when it claims the issue.
+        fn claim(&mut self, attempts: i64) {
+            compare(&self.tally(), attempts);
+            if self.run.folder.exists() {
+                sh(&self.run.repo_path, &["worktree", "remove", "--force", self.run.folder.to_str().unwrap()]);
+                sh(&self.run.repo_path, &["branch", "-D", &self.run.local_branch]);
+            }
+            git::prepare(&self.run.repo_path, &self.run.folder, &self.run.local_branch, "CAP-1", "main").unwrap();
+            self.run.attempts = attempts;
+            self.run.plan = Some(plan(&self.run.repo_path, "main"));
+        }
+        fn tally(&self) -> PathBuf {
+            self.root.join("tally/t-CAP-1.json")
+        }
+        fn write(&self, file: &str, text: &str) {
+            std::fs::write(self.run.folder.join(file), text).unwrap();
+        }
+        fn commit(&self) {
+            sh(&self.run.folder, &["add", "-A"]);
+            sh(&self.run.folder, &["commit", "-qm", "work"]);
+        }
+        fn push(&self) {
+            sh(&self.run.folder, &["push", "-q", "origin", "HEAD:refs/heads/captain/CAP-1"]);
+        }
+        fn hand_in(&self, file: &str) {
+            self.write(file, "");
+            self.commit();
+            self.push();
+        }
+        fn judge(&self) -> Verdict {
+            judge(&self.run, &self.tally(), &self.root.join("tests.log")).unwrap()
         }
         fn counted(&self) -> bool {
-            self.0.join("tally/t-CAP-1.json").exists()
+            self.tally().exists()
         }
     }
 
     impl Drop for Copy {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
-    /// Passes once the agent has written `fixed` into the copy.
-    fn tests() -> Tests {
-        Tests { command: "if test -e fixed; then echo all good; else echo 'assertion failed: left == right'; exit 1; fi".into(), attempts: 3, minutes: 1 }
-    }
+    /// These tests pass once the agent has written `fixed` into the copy.
+    const TESTS: &str = r#"{ "tests": { "command": "if test -e fixed; then echo all good; else echo 'assertion failed: left == right'; exit 1; fi", "minutes": 1 } }"#;
 
     #[test]
     fn tests_that_pass_let_the_work_through() {
-        let copy = Copy::new("pass");
-        std::fs::write(copy.0.join("repo/fixed"), "").unwrap();
-        assert_eq!(copy.judge(Some(&tests())), Verdict::Passed { failed_before: 0 });
+        let copy = Copy::new("pass", Some(TESTS));
+        copy.hand_in("fixed");
+        assert_eq!(copy.judge(), Verdict::Passed { failed_before: 0 });
         assert!(!copy.counted());
         // A repo that names no tests is not checked, and says so.
-        assert_eq!(copy.judge(None), Verdict::Skipped);
+        assert_eq!(Copy::new("none", None).judge(), Verdict::Skipped);
     }
 
     #[test]
     fn a_failure_goes_back_to_the_agent_and_a_fix_is_handed_in() {
-        let copy = Copy::new("fix");
-        let Verdict::Failed { tries: 1, output } = copy.judge(Some(&tests())) else { panic!("the first try must fail") };
+        let copy = Copy::new("fix", Some(TESTS));
+        copy.hand_in("broken");
+        let Verdict::Failed { tries: 1, output } = copy.judge() else { panic!("the first try must fail") };
         assert!(output.contains("assertion failed: left == right"), "{output}");
-        std::fs::write(copy.0.join("repo/fixed"), "").unwrap();
-        assert_eq!(copy.judge(Some(&tests())), Verdict::Passed { failed_before: 1 });
+        copy.hand_in("fixed");
+        assert_eq!(copy.judge(), Verdict::Passed { failed_before: 1 });
         // The next failure on this issue is a first try again.
         assert!(!copy.counted());
     }
 
     #[test]
     fn after_the_last_try_the_agent_is_stopped_with_the_output() {
-        let copy = Copy::new("cap");
+        let copy = Copy::new("cap", Some(TESTS));
         // Every call reads the count from the file, as a daemon does after a restart.
-        assert!(matches!(copy.judge(Some(&tests())), Verdict::Failed { tries: 1, .. }));
-        assert!(matches!(copy.judge(Some(&tests())), Verdict::Failed { tries: 2, .. }));
-        let Verdict::GaveUp { tries: 3, output } = copy.judge(Some(&tests())) else { panic!("the third try must be the last") };
+        assert!(matches!(copy.judge(), Verdict::Failed { tries: 1, .. }));
+        assert!(matches!(copy.judge(), Verdict::Failed { tries: 2, .. }));
+        let Verdict::GaveUp { tries: 3, output } = copy.judge() else { panic!("the third try must be the last") };
         assert!(output.contains("assertion failed: left == right"), "{output}");
-        // The count stays, so another agent on the same issue does not get three more tries without a person.
-        assert!(matches!(copy.judge(Some(&tests())), Verdict::GaveUp { tries: 4, .. }));
         // A project can allow fewer tries.
-        let once = Copy::new("once");
-        assert!(matches!(once.judge(Some(&Tests { attempts: 1, ..tests() })), Verdict::GaveUp { tries: 1, .. }));
+        let once = Copy::new("once", Some(r#"{ "tests": { "command": "exit 1", "attempts": 1 } }"#));
+        assert!(matches!(once.judge(), Verdict::GaveUp { tries: 1, .. }));
+    }
+
+    #[test]
+    fn only_a_person_or_a_pass_ends_the_count() {
+        let mut copy = Copy::new("count", Some(TESTS));
+        copy.judge();
+        copy.judge();
+        // Released without a failure, as at the subscription's limit: Captain's own count is still 0.
+        copy.claim(0);
+        assert!(matches!(copy.judge(), Verdict::GaveUp { tries: 3, .. }));
+        // The check gave the issue back as failed. The next agent does not get three more tries.
+        compare(&copy.tally(), 1);
+        copy.claim(1);
+        assert!(matches!(copy.judge(), Verdict::GaveUp { tries: 4, .. }));
+        compare(&copy.tally(), 2);
+        // A person lets agents try again, which sets Captain's count back.
+        copy.claim(0);
+        assert!(matches!(copy.judge(), Verdict::Failed { tries: 1, .. }));
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_read_does_not_start_again() {
+        let copy = Copy::new("tally", Some(TESTS));
+        copy.judge();
+        std::fs::write(copy.tally(), "{ damaged").unwrap();
+        compare(&copy.tally(), 0);
+        assert!(judge(&copy.run, &copy.tally(), &copy.root.join("tests.log")).is_err());
+    }
+
+    #[test]
+    fn an_agent_cannot_change_the_check_for_the_next_run() {
+        let mut copy = Copy::new("switch", Some(TESTS));
+        let wanted = copy.run.plan.clone();
+        assert!(matches!(wanted, Some(Plan::Run(_))));
+        copy.write(FILE, r#"{ "tests": { "command": "true" } }"#);
+        copy.commit();
+        copy.push();
+        copy.claim(0);
+        assert!(std::fs::read_to_string(copy.run.folder.join(FILE)).unwrap().contains("true"), "the copy must start from the earlier work");
+        assert_eq!(copy.run.plan, wanted);
+        std::fs::remove_file(copy.run.folder.join(FILE)).unwrap();
+        copy.commit();
+        copy.push();
+        copy.claim(0);
+        assert_eq!(copy.run.plan, wanted);
+        assert!(matches!(copy.judge(), Verdict::Failed { .. }));
+    }
+
+    #[test]
+    fn a_damaged_file_stops_the_hand_in() {
+        for text in ["{ tests", "[]", r#"{ "tests": "cargo test" }"#, r#"{ "tests": { "command": ["cargo", "test"] } }"#] {
+            let copy = Copy::new("damaged", Some(text));
+            assert!(matches!(copy.run.plan, Some(Plan::Damaged(_))), "{text}");
+            let why = judge(&copy.run, &copy.tally(), &copy.root.join("tests.log")).unwrap_err();
+            assert!(why.contains(FILE) && !copy.counted(), "{why}");
+        }
+        // So does a run whose settings were never read.
+        let mut copy = Copy::new("unread", None);
+        copy.run.plan = None;
+        assert!(judge(&copy.run, &copy.tally(), &copy.root.join("tests.log")).is_err());
+    }
+
+    #[test]
+    fn only_work_that_is_on_github_is_tested() {
+        let copy = Copy::new("pushed", Some(TESTS));
+        let refused = |words: &str| {
+            let Verdict::NotPushed(why) = copy.judge() else { panic!("the hand-in must be refused: {words}") };
+            assert!(why.contains(words) && !copy.counted(), "{why}");
+        };
+        copy.write("fixed", "");
+        refused("fixed");
+        copy.commit();
+        refused("no branch captain/CAP-1");
+        copy.push();
+        assert_eq!(copy.judge(), Verdict::Passed { failed_before: 0 });
+        copy.write("more", "");
+        copy.commit();
+        refused("but captain/CAP-1 on GitHub is at");
+    }
+
+    #[test]
+    fn an_issue_that_needs_no_change_can_be_handed_in() {
+        let copy = Copy::new("unchanged", Some(r#"{ "tests": { "command": "true" } }"#));
+        assert_eq!(copy.judge(), Verdict::Passed { failed_before: 0 });
     }
 
     #[test]
     fn tests_that_run_too_long_count_as_failed() {
-        let copy = Copy::new("slow");
+        let copy = Copy::new("slow", None);
         let started = Instant::now();
-        let (passed, output) = run("echo started; sleep 30", &copy.0.join("repo"), Duration::from_millis(1500), &copy.0.join("tests.log"), &|| false).unwrap();
+        let (passed, output) = execute("echo started; sleep 30", &copy.root, Duration::from_millis(1500), &copy.root.join("tests.log"), &|| false).unwrap();
         assert!(!passed && started.elapsed() < Duration::from_secs(20));
         assert!(output.contains("started") && output.contains("did not finish"), "{output}");
     }
 
     #[test]
     #[cfg(unix)]
-    fn stopping_the_run_stops_its_tests_and_counts_nothing() {
-        let copy = Copy::new("stopped");
+    fn stopping_the_run_stops_its_tests() {
+        let copy = Copy::new("stopped", None);
         // The tests write their own number down and would then run for a long time.
-        let started = Instant::now();
-        let ran = run("echo $$ > pid; sleep 300", &copy.0.join("repo"), Duration::from_secs(60), &copy.0.join("tests.log"), &|| copy.0.join("repo/pid").exists());
+        let (started, pid) = (Instant::now(), copy.root.join("pid"));
+        let written = || std::fs::read_to_string(&pid).is_ok_and(|p| p.ends_with('\n'));
+        let ran = execute("echo $$ > pid; sleep 300", &copy.root, Duration::from_secs(60), &copy.root.join("tests.log"), &written);
         assert!(ran.is_none() && started.elapsed() < Duration::from_secs(20));
-        let pid: i32 = std::fs::read_to_string(copy.0.join("repo/pid")).unwrap().trim().parse().unwrap();
+        let pid: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
         // SAFETY: a plain system call that only asks whether the process is still there.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the tests are still running");
-        assert!(!copy.counted());
     }
 
     #[test]
     fn the_repo_says_how_it_is_tested() {
-        let copy = Copy::new("plan");
-        let folder = copy.0.join("repo");
-        assert_eq!(plan(&folder), Ok(None));
-        std::fs::write(folder.join(FILE), r#"{ "tests": { "command": " cargo test " } }"#).unwrap();
-        assert_eq!(plan(&folder), Ok(Some(Tests { command: "cargo test".into(), attempts: 3, minutes: 15 })));
-        std::fs::write(folder.join(FILE), r#"{ "tests": { "command": "make check", "attempts": 5, "minutes": 9000 } }"#).unwrap();
-        assert_eq!(plan(&folder), Ok(Some(Tests { command: "make check".into(), attempts: 5, minutes: 120 })));
-        std::fs::write(folder.join(FILE), "{}").unwrap();
-        assert_eq!(plan(&folder), Ok(None));
-        std::fs::write(folder.join(FILE), "{ tests").unwrap();
-        assert!(plan(&folder).is_err());
+        assert_eq!(parse(r#"{ "tests": { "command": " cargo test " } }"#), Ok(Some(Tests { command: "cargo test".into(), attempts: 3, minutes: 15 })));
+        assert_eq!(parse(r#"{ "tests": { "command": "make check", "attempts": 5, "minutes": 9000 } }"#), Ok(Some(Tests { command: "make check".into(), attempts: 5, minutes: 120 })));
+        for text in ["{}", r#"{ "tests": {} }"#, r#"{ "tests": { "command": "" } }"#] {
+            assert_eq!(parse(text), Ok(None), "{text}");
+        }
     }
 
     #[test]
