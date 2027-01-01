@@ -4,7 +4,7 @@ use crate::api::{Client, Fault};
 use crate::claude::{self, Ended, Job, Stopper};
 use crate::store::{Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
-use crate::{Result, git, hooks, merge, now, release, repos, rules, uuid};
+use crate::{Result, check, git, hooks, merge, now, release, repos, rules, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -681,8 +681,13 @@ impl Engine {
                 return;
             }
         };
+        let team = self.teams[i].connection.team().to_string();
+        let attempts = issue["attempts"].as_i64().unwrap_or(0);
+        check::compare(&check::tally(&self.home, &team, &id), attempts);
         self.runs.push(Run {
-            team: self.teams[i].connection.team().to_string(),
+            plan: None,
+            attempts,
+            team,
             title: text(&issue["title"]),
             prompt: first_prompt(issue, &id, &default_branch, earlier) + &team_note(&claim["note"]).unwrap_or_default(),
             note_seen: claim["note"]["at"].as_i64().unwrap_or(0),
@@ -694,6 +699,7 @@ impl Engine {
             repo,
             folder,
             local_branch,
+            default_branch,
             started: false,
             answers_seen: 0,
             nudged: false,
@@ -802,6 +808,7 @@ impl Engine {
                 prompt: &prompt,
                 limit,
                 first_on_path: Some(&bin),
+                settings: None,
             };
             let how = claude::run(&job, &stopper, |words| {
                 let _ = events.send(Event::Doing { session: id.clone(), words });
@@ -867,6 +874,27 @@ impl Engine {
         self.drop_run(session);
     }
 
+    /// Reads how the repo is tested, once per run. A damaged file is read again at each turn, as a person may have mended it.
+    fn read_plan(&mut self, at: usize, client: &Client) {
+        let run = &self.runs[at];
+        if matches!(run.plan, Some(check::Plan::Untested | check::Plan::Run(_))) {
+            return;
+        }
+        // Without a connection, the version fetched with the copy is used.
+        let _ = git::refresh(&run.repo_path, &run.default_branch);
+        let plan = check::plan(&run.repo_path, &run.default_branch);
+        let say = |body: String| {
+            let _ = client.call("log_activity", json!({ "session": run.session, "type": "error", "body": body }), None);
+        };
+        if let check::Plan::Damaged(why) = &plan {
+            say(format!("The repo's tests cannot run, so this work cannot be handed in until it is fixed: {why}"));
+        } else if let (check::Plan::Run(_), Some(agent)) = (&plan, self.config.agent.as_ref().filter(|a| !a.program.is_empty())) {
+            // Only Claude Code asks before a tool call. Said here, so that nobody takes the work for tested.
+            say(format!("Captain does not run the repo's tests before this hand-in: {} works on the issue, and the check needs Claude Code.", if agent.name.is_empty() { "another agent program" } else { &agent.name }));
+        }
+        self.runs[at].plan = Some(plan);
+    }
+
     /// Starts or continues the conversation of a run.
     fn go_on(&mut self, session: &str) {
         // One agent per issue: a run that has a process never gets a second one.
@@ -879,6 +907,12 @@ impl Engine {
         if self.runs[at].crashes >= CRASHES {
             let note = format!("This computer stopped {CRASHES} times in a row in the middle of this issue, so the agent did not try again. Pushed work is on the branch");
             return self.hand_back(session, note, true);
+        }
+        // A run from before this was noted gets it now.
+        if self.runs[at].default_branch.is_empty()
+            && let Some(branch) = team.branches.get(&self.runs[at].repo.to_lowercase())
+        {
+            self.runs[at].default_branch = branch.clone();
         }
         // The copy can be gone after a restart: deleted by hand, or with the whole working folder.
         let mut restored = None;
@@ -936,13 +970,24 @@ impl Engine {
                 _ => next,
             }
         };
+        // The run remembers its default branch, so a push to it is refused also when the repo is no longer linked.
+        let branch = team.branches.get(&self.runs[at].repo.to_lowercase()).unwrap_or(&self.runs[at].default_branch).clone();
+        self.read_plan(at, &client);
         let run = self.runs[at].clone();
         // Set again at every turn: for a copy made before there was a hook, and for one whose setting a run changed.
-        if let Some(branch) = team.branches.get(&run.repo.to_lowercase()).filter(|_| run.folder.exists()) {
-            let _ = hooks::protect(&run.folder, &self.tools.hooks, branch);
+        if !branch.is_empty() && run.folder.exists() {
+            let _ = hooks::protect(&run.folder, &self.tools.hooks, &branch);
         }
         let run_folder = match self.home.run_folder(session) {
             Ok(folder) => folder,
+            Err(why) => {
+                self.problem = Some(why);
+                return;
+            }
+        };
+        // Claude Code asks this program before the agent's hand-in goes through, and the repo's tests run then.
+        let settings = match check::settings(session, run.plan.as_ref()) {
+            Ok(settings) => settings,
             Err(why) => {
                 self.problem = Some(why);
                 return;
@@ -975,6 +1020,7 @@ impl Engine {
                 prompt: &prompt,
                 limit,
                 first_on_path: Some(&bin),
+                settings: Some(&settings),
             };
             let tell = |words| {
                 let _ = events.send(Event::Doing { session: run.session.clone(), words });
@@ -1017,6 +1063,9 @@ impl Engine {
                 if handed_over && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
+                } else if let Some(why) = self.home.run_folder(session).ok().and_then(|folder| std::fs::read_to_string(check::gave_up_file(&folder)).ok()) {
+                    // The check before the hand-in gave the issue back itself, after the last failed try.
+                    self.watcher.notice(Notice::Failed { issue, title, why });
                 }
                 return self.drop_run(session);
             }
@@ -1086,6 +1135,15 @@ impl Engine {
         }
         let Some(at) = self.runs.iter().position(|r| r.session == session) else { return };
         let run = self.runs.remove(at);
+        // What Captain counts now is what a later claim is compared with, to see whether a person allowed new tries.
+        let tally = check::tally(&self.home, &run.team, &run.issue);
+        if tally.exists()
+            && let Some(team) = self.teams.iter().find(|t| t.connection.team() == run.team)
+            && let Ok(issue) = team.client.call("get_issue", json!({ "issue": run.issue }), None)
+            && let Some(attempts) = issue["attempts"].as_i64()
+        {
+            check::compare(&tally, attempts);
+        }
         if !git::clean_up(&run.repo_path, &run.folder, &run.local_branch, &run.issue).unwrap_or(false) {
             self.kept.push(run.folder.display().to_string());
         }

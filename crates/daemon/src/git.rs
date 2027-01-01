@@ -82,6 +82,40 @@ pub fn restore(repo: &Path, folder: &Path, local_branch: &str, issue: &str, defa
     Ok("your last commit")
 }
 
+/// Gets the newest version of one branch from GitHub.
+pub fn refresh(repo: &Path, branch: &str) -> Result<()> {
+    git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]).map(|_| ())
+}
+
+/// A file at the top of the repo as it is on a branch on GitHub, as last fetched. Nothing, when the branch has no such file.
+pub fn file_on(repo: &Path, branch: &str, file: &str) -> Result<Option<String>> {
+    let at = format!("refs/remotes/origin/{branch}");
+    if git(repo, &["ls-tree", "--full-tree", "--name-only", &at, "--", file])?.is_empty() {
+        return Ok(None);
+    }
+    git(repo, &["show", &format!("{at}:{file}")]).map(Some)
+}
+
+/// Why the files in a copy are not what is on the issue's branch on GitHub. Nothing, when they are the same.
+/// An issue that needed no change has no branch, and then the copy must hold nothing but the default branch.
+pub fn not_handed_in(repo: &Path, folder: &Path, issue: &str, default_branch: &str) -> Result<Option<String>> {
+    let changed = git(folder, &["status", "--porcelain"])?;
+    if !changed.is_empty() {
+        let files: Vec<&str> = changed.lines().take(20).collect();
+        return Ok(Some(format!("These files are not committed:\n{}", files.join("\n"))));
+    }
+    let branch = remote_branch(issue);
+    let head = git(folder, &["rev-parse", "HEAD"])?;
+    // GitHub is asked, because a repo that Captain fetched itself does not note what a push sent.
+    let there = git(repo, &["ls-remote", "origin", &format!("refs/heads/{branch}")])?;
+    Ok(match there.split_whitespace().next() {
+        Some(pushed) if pushed == head => None,
+        Some(pushed) => Some(format!("Your last commit is {head}, but {branch} on GitHub is at {pushed}.")),
+        None if git(folder, &["merge-base", "--is-ancestor", "HEAD", &format!("refs/remotes/origin/{default_branch}")]).is_ok() => None,
+        None => Some(format!("Your commits are not on GitHub: there is no branch {branch}.")),
+    })
+}
+
 /// A copy of the repo at one commit of a pull request, for a reviewer to read. Nothing is committed in it.
 pub fn review_copy(repo: &Path, folder: &Path, branch: &str, head: &str, default_branch: &str, hooks: Option<&Path>) -> Result<()> {
     // Both come from Captain and end up in a command, so they must look like what they are.

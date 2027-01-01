@@ -26,9 +26,25 @@ Agents are told never to push to the default branch, never to force push and nev
 
 - Every copy gets a `pre-push` hook. git runs it for every push from the copy, whatever program started it, and the hook refuses a push to the default branch, a force push that drops commits, and deleting a branch on GitHub. The repo's own hooks run after it as before. The hook is set for the copy alone, so your own checkout of the same repo is not touched.
 - Every run finds a stand-in for GitHub's program first on its `PATH`. It refuses `gh pr merge` and the calls of `gh api` that merge, delete a branch or move one by force, and hands everything else to the real `gh`.
-- Both stop accidents only. A run can push with `--no-verify`, which skips every hook, change its copy's git settings, call the real `gh` by its full path, or talk to GitHub without either program. What holds for every program on every computer is a rule on GitHub. So Captain asks GitHub, when it first sees a repo and from time to time after, whether the default branch forbids force pushes and requires a pull request. A repo without such a rule is named in the app, by `captain run` and `captain status`, in a notification, and on the Machines page. Add the rule in the repo under Settings, Rules; the warning goes within ten minutes.
+- Both stop accidents only. A run can push with `--no-verify`, which skips every hook, change its copy's git settings, call the real `gh` by its full path, or talk to GitHub without either program. The tests that run before a hand-in (below) use your login shell, which can put the real `gh` first again; the hook still holds there. What holds for every program on every computer is a rule on GitHub. So Captain asks GitHub, when it first sees a repo and from time to time after, whether the default branch forbids force pushes and requires a pull request. A repo without such a rule is named in the app, by `captain run` and `captain status`, in a notification, and on the Machines page. Add the rule in the repo under Settings, Rules; the warning goes within ten minutes.
 
 Captain asks with `gh`, so `gh` must be installed and signed in for the check. Rulesets can be read by anyone who can read the repo. The older branch protection shows its details to admins of the repo only: if the branch has one and this computer's sign-in cannot read it, Captain says nothing about that repo. The stand-in for `gh` and the hook need a Mac or Linux.
+
+### Tests before review
+
+A repo can say how it is tested, in a file named `.captain.json` at its top:
+
+```
+{ "tests": { "command": "cargo test --workspace", "attempts": 3, "minutes": 15 } }
+```
+
+When an agent hands its work in, the daemon first runs that command in the agent's copy of the repo, in your login shell. If the tests pass, the work goes on to review. If they fail, or take longer than `minutes`, the hand-in is stopped and the same agent gets the output to fix the cause. After `attempts` failed tries (3 unless the file says otherwise) the agent is stopped and the issue goes back as failed, with the last output in its note, for a person to look at. Each result is written on the issue.
+
+- The file is read from the default branch on GitHub when the run starts. A version that an agent changed or deleted on its own branch does not count until a person has merged it.
+- Only work that is committed and pushed is tested, because that is what a reviewer gets. Otherwise the agent is told to commit and push first, which is no failed try. An issue that needed no change can be handed in without a branch.
+- The failed tries are counted in a file per issue on this computer, so stopping Captain does not start the count again, and neither does an issue that is given back for another reason, such as the subscription's limit. The count ends when the tests pass, or when a person lets agents try again.
+- A repo without the file, or without a command in it, is not tested, and the issue says so. A file that is there but damaged stops the hand-in, and the agent asks a person. Once it is mended on the default branch, the answer lets the agent go on.
+- Other agent programs (below) cannot be checked this way: only Claude Code asks before it hands in. Their issues say that the tests were not run.
 
 ### Other agent programs
 

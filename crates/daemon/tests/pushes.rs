@@ -228,6 +228,7 @@ fn a_run_finds_the_stand_in_before_the_real_gh() {
         prompt: "hello",
         limit: Duration::from_secs(30),
         first_on_path: Some(&tools.bin),
+        settings: None,
     };
     assert_eq!(claude::run(&job, &Stopper::default(), |_| {}).unwrap(), Ended::Finished("ok".into()));
     assert_eq!(std::fs::read_to_string(folder.join("which.txt")).unwrap().trim(), tools.bin.join("gh").to_str().unwrap());

@@ -2,6 +2,7 @@
 //! one in its own copy of the repo, and tells Captain how it went.
 
 pub mod api;
+pub mod check;
 pub mod claude;
 pub mod engine;
 pub mod git;
