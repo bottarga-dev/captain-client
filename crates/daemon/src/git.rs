@@ -2,11 +2,17 @@
 
 use crate::Result;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    git_with(folder, args, "")
+}
+
+/// Runs git with text to read, for lists that can be too long for a command line.
+fn git_with(folder: &Path, args: &[&str], input: &str) -> Result<String> {
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(folder)
         // Give up on a line that carries nothing, instead of waiting for ever.
@@ -14,9 +20,16 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         // Fail instead of waiting for a password nobody can type.
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("git did not start: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // git reads the whole list before it answers. If it stops early, its own message says why.
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git did not finish: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -103,7 +116,8 @@ pub fn home(folder: &Path) -> Result<PathBuf> {
 }
 
 /// Asks GitHub what it has now, so that nothing is decided from what this computer remembers.
-/// A repo the daemon fetched itself also gets its default branch moved to GitHub's.
+/// With a default branch, that local branch is moved to GitHub's, and whatever else was in it is lost. So it is only
+/// given for a repo the daemon fetched itself, never for one a person added.
 /// Gives back the last commit of every pull request: GitHub keeps those after their branch is deleted.
 pub fn refresh(repo: &Path, default_branch: Option<&str>) -> Result<HashSet<String>> {
     git(repo, &["fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
@@ -113,13 +127,26 @@ pub fn refresh(repo: &Path, default_branch: Option<&str>) -> Result<HashSet<Stri
         // git refuses this while a copy has the branch checked out, which is right.
         let _ = git(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:refs/heads/{branch}")]);
     }
-    let pulls = git(repo, &["ls-remote", "origin", "refs/pull/*/head"]).unwrap_or_default();
+    let pulls = git(repo, &["ls-remote", "origin", "refs/pull/*/head"])?;
     Ok(pulls.lines().filter_map(|line| line.split_whitespace().next()).map(str::to_string).collect())
 }
 
-/// Whether GitHub had this commit when `refresh` last asked: in a branch, or as the last commit of a pull request.
-fn on_github(repo: &Path, commit: &str, pulls: &HashSet<String>) -> bool {
-    pulls.contains(commit) || git(repo, &["for-each-ref", "--count=1", "--contains", commit, "refs/remotes/origin"]).is_ok_and(|found| !found.is_empty())
+/// How many commits up to this one GitHub did not have when `refresh` last asked, in any branch or pull request.
+/// A pull request counts with all its commits, because GitHub keeps them after the branch is deleted.
+fn not_on_github(repo: &Path, commit: &str, pulls: &HashSet<String>) -> Result<usize> {
+    let number = |found: String| found.parse::<usize>().map_err(|e| e.to_string());
+    let missing = number(git(repo, &["rev-list", "--count", commit, "--not", "--remotes=origin"])?)?;
+    if missing == 0 || pulls.is_empty() || pulls.contains(commit) {
+        return Ok(if pulls.contains(commit) { 0 } else { missing });
+    }
+    let list = |before: &str| pulls.iter().map(|tip| format!("{before}{tip}\n")).collect::<String>();
+    let count = || git_with(repo, &["rev-list", "--count", commit, "--not", "--remotes=origin", "--not", "--stdin"], &list("^"));
+    // git refuses a commit it does not know. Then the pull requests are fetched, without giving them a name in the
+    // repo: it may be a person's own, and they would see every one of them in it.
+    number(count().or_else(|_| {
+        git_with(repo, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--stdin", "origin"], &list(""))?;
+        count()
+    })?)
 }
 
 fn count(n: usize, one: &str, more: &str) -> String {
@@ -140,9 +167,10 @@ pub fn clean_up(folder: &Path, pulls: &HashSet<String>) -> Result<Option<String>
     }
     let repo = home(folder)?;
     let head = git(folder, &["rev-parse", "HEAD"])?;
-    if !on_github(&repo, &head, pulls) {
-        let ahead = git(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"]).ok().and_then(|n| n.parse().ok()).unwrap_or(1).max(1);
-        return Ok(Some(format!("{} not pushed to GitHub", count(ahead, "commit was", "commits were"))));
+    match not_on_github(&repo, &head, pulls) {
+        Ok(0) => {}
+        Ok(ahead) => return Ok(Some(format!("{} not pushed to GitHub", count(ahead, "commit was", "commits were")))),
+        Err(why) => return Ok(Some(format!("GitHub could not be asked whether it has this work. {why}"))),
     }
     let branch = git(folder, &["branch", "--show-current"]).unwrap_or_default();
     // Without --force, git itself refuses if something is left after all.
@@ -173,7 +201,7 @@ pub fn remove_branch(repo: &Path, branch: &str, pulls: &HashSet<String>) -> bool
     let Ok(tip) = git(repo, &["rev-parse", &format!("refs/heads/{branch}")]) else { return false };
     let marked = git(repo, &["config", "--get", &format!("branch.{branch}.{PUSHED}")]).is_ok_and(|pushed| pushed == tip);
     // git refuses a branch that a copy still uses, and forgets the mark with the branch.
-    (marked || on_github(repo, &tip, pulls)) && git(repo, &["branch", "--quiet", "-D", branch]).is_ok()
+    (marked || not_on_github(repo, &tip, pulls) == Ok(0)) && git(repo, &["branch", "--quiet", "-D", branch]).is_ok()
 }
 
 /// The issue a copy or a local branch was made for, from its name: `GAL-12-abc123` is `GAL-12`.
@@ -286,6 +314,27 @@ mod tests {
         let pulls = refresh(&repo, Some("main")).unwrap();
         assert_eq!(clean_up(&old, &pulls).unwrap(), None);
         assert!(remove_branch(&repo, "captain-local/GAL-3-cccccc", &pulls));
+
+        // Two runs on one issue, the second from another computer. The pull request is merged and its branch deleted, so
+        // the first run's commit is in no branch and is not the last of the pull request. GitHub still has it.
+        let first = copy("GAL-4-dddddd");
+        work(&first, "GAL-4", true);
+        run(&seed, &["fetch", "--quiet", "origin", "captain/GAL-4"]);
+        run(&seed, &["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+        work(&seed, "GAL-4", true);
+        run(&origin, &["update-ref", "refs/pull/8/head", "refs/heads/captain/GAL-4"]);
+        run(&origin, &["update-ref", "-d", "refs/heads/captain/GAL-4"]);
+        let pulls = refresh(&repo, Some("main")).unwrap();
+        let refs = run(&repo, &["for-each-ref"]);
+        // Commits that reached no pull request are still counted, and only those.
+        assert_eq!(clean_up(&unpushed, &pulls).unwrap().as_deref(), Some("1 file is not committed"));
+        assert_eq!(not_on_github(&repo, "captain-local/GAL-2-bbbbbb", &pulls), Ok(2));
+        assert_eq!(not_on_github(&repo, "captain-local/GAL-4-dddddd", &pulls), Ok(0));
+        assert_eq!(run(&repo, &["for-each-ref"]), refs, "the pull requests get no name in the repo");
+        assert_eq!(clean_up(&first, &pulls).unwrap(), None);
+        // The branch goes by the same check, also without the mark that the copy left.
+        run(&repo, &["config", "--unset", "branch.captain-local/GAL-4-dddddd.captainpushed"]);
+        assert!(remove_branch(&repo, "captain-local/GAL-4-dddddd", &pulls));
 
         // Once the rest is committed and pushed, the kept copy goes as well.
         work(&unpushed, "GAL-2", true);

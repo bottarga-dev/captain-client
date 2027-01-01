@@ -1051,29 +1051,14 @@ impl Engine {
         self.tidied = Instant::now();
         let workspace = self.config.workspace();
         let default_of = |name: &str| self.teams.iter().filter(|t| !t.removed).find_map(|t| t.branches.get(&name.to_lowercase()).cloned());
-        // The repos on this computer and their default branch. Those in the working folder are the client's own.
-        let mut defaults: HashMap<PathBuf, String> = HashMap::new();
-        let mut own = vec![];
-        for owner in list(workspace.join("repos")) {
-            for folder in list(owner.clone()) {
-                let name = format!("{}/{}", owner.file_name().unwrap_or_default().to_string_lossy(), folder.file_stem().unwrap_or_default().to_string_lossy());
-                if let (Some(branch), Ok(repo)) = (default_of(&name), git::home(&folder)) {
-                    own.push(repo.clone());
-                    defaults.insert(repo, branch);
-                }
-            }
-        }
-        for added in &self.config.repos {
-            if let (Some(branch), Ok(repo)) = (default_of(&added.name), git::home(&added.path)) {
-                defaults.insert(repo, branch);
-            }
-        }
+        let repos = repos_here(&workspace, &self.config.repos, default_of);
         // What GitHub has, asked once per repo and only when something depends on it.
         let mut asked: HashMap<PathBuf, Result<HashSet<String>>> = HashMap::new();
-        let ask = |asked: &mut HashMap<PathBuf, Result<HashSet<String>>>, repo: &PathBuf| asked.entry(repo.clone()).or_insert_with(|| git::refresh(repo, defaults.get(repo).map(String::as_str))).clone();
+        let ask = |asked: &mut HashMap<PathBuf, Result<HashSet<String>>>, repo: &PathBuf| asked.entry(repo.clone()).or_insert_with(|| git::refresh(repo, repos.get(repo).and_then(|keep| keep.as_deref()))).clone();
+        let own: Vec<&PathBuf> = repos.iter().filter(|(_, keep)| keep.is_some()).map(|(repo, _)| repo).collect();
         if !own.is_empty() && self.fetched.is_none_or(|at| at.elapsed() >= FETCH_EVERY) {
             self.fetched = Some(Instant::now());
-            for repo in &own {
+            for repo in own {
                 let _ = ask(&mut asked, repo);
             }
         }
@@ -1103,7 +1088,7 @@ impl Engine {
         // The branch of a run stays while its issue is open, and goes when the issue is done.
         let used: HashSet<&str> = self.runs.iter().map(|r| r.local_branch.as_str()).collect();
         let mut done: HashMap<String, bool> = HashMap::new();
-        for repo in defaults.keys() {
+        for repo in repos.keys() {
             for branch in git::branches_without_copy(repo) {
                 let Some(issue) = git::issue_of(&branch).filter(|_| !used.contains(branch.as_str())) else { continue };
                 if !done.contains_key(issue) {
@@ -1214,6 +1199,30 @@ fn ours(folder: &std::path::Path) -> bool {
     folder.is_dir() && (git::issue_of(name).is_some() || name.starts_with("review-"))
 }
 
+/// The linked repos on this computer, each with the branch to keep at GitHub's. Only the repos that the client fetched
+/// into the working folder have one: in a repo that a person added, the default branch may hold their own commits.
+fn repos_here(workspace: &std::path::Path, added: &[crate::store::Repo], default_of: impl Fn(&str) -> Option<String>) -> HashMap<PathBuf, Option<String>> {
+    let mut found = HashMap::new();
+    // A link, or a folder that is no repo, can lead git to a repo elsewhere. That one is not the client's.
+    let root = workspace.join("repos").canonicalize().unwrap_or_else(|_| workspace.join("repos"));
+    for owner in list(root.clone()) {
+        for folder in list(owner.clone()) {
+            let name = format!("{}/{}", owner.file_name().unwrap_or_default().to_string_lossy(), folder.file_stem().unwrap_or_default().to_string_lossy());
+            if let (Some(branch), Ok(repo)) = (default_of(&name), git::home(&folder))
+                && repo.starts_with(&root)
+            {
+                found.insert(repo, Some(branch));
+            }
+        }
+    }
+    for repo in added.iter().filter(|r| default_of(&r.name).is_some()) {
+        if let Ok(home) = git::home(&repo.path) {
+            found.entry(home).or_insert(None);
+        }
+    }
+    found
+}
+
 /// What a folder holds, or nothing if it cannot be read.
 fn list(folder: PathBuf) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path())
@@ -1258,4 +1267,54 @@ fn team_note(note: &Value) -> Option<String> {
 
 fn release_key(team: &str, work: &Value) -> String {
     format!("{team} {} {} {}", work["release"], work["repo"], work["step"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn run(folder: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(folder).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn only_the_main_of_a_fetched_repo_is_moved() {
+        let root = std::env::temp_dir().join(format!("captain-engine-{}", crate::uuid()));
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+        run(&root, &["clone", "--quiet", origin.to_str().unwrap(), "seed"]);
+        let seed = root.join("seed");
+        run(&seed, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        run(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+
+        // One repo that the client fetched, and one without files that a person keeps and works in through a worktree.
+        let workspace = root.join("folder");
+        let fetched = workspace.join("repos/acme/web.git");
+        let theirs = root.join("theirs.git");
+        for repo in [&fetched, &theirs] {
+            run(&root, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        }
+        let tree = root.join("tree");
+        run(&theirs, &["worktree", "add", "--quiet", tree.to_str().unwrap(), "main"]);
+        run(&tree, &["commit", "--quiet", "--allow-empty", "-m", "never pushed"]);
+        let own_work = run(&tree, &["rev-parse", "HEAD"]);
+        run(&tree, &["checkout", "--quiet", "-b", "other"]);
+        run(&seed, &["commit", "--quiet", "--allow-empty", "-m", "second"]);
+        run(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+
+        let added = [crate::store::Repo { name: "acme/app".into(), path: tree }];
+        let repos = repos_here(&workspace, &added, |_| Some("main".into()));
+        assert_eq!(repos.len(), 2);
+        for (repo, keep) in &repos {
+            git::refresh(repo, keep.as_deref()).unwrap();
+        }
+        assert_eq!(run(&fetched, &["rev-parse", "main"]), run(&origin, &["rev-parse", "main"]));
+        assert_eq!(run(&theirs, &["rev-parse", "main"]), own_work);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
