@@ -168,6 +168,8 @@ pub enum Step {
     Code { code: String, page: String, anywhere: String },
     Connected { team: String, machine: String },
     Starting,
+    /// It runs, and something the person should know is not as it should be.
+    Warning(String),
 }
 
 /// Connects the server to a team: it shows a code, and a person confirms it on the website from any device.
@@ -190,14 +192,23 @@ pub fn connect(ssh: &Ssh, address: &str, mut say: impl FnMut(Step)) -> Result<(S
     connected.ok_or_else(|| format!("{address} did not say which team it joined"))
 }
 
-/// Starts Captain on the server. It goes on after this computer hangs up.
-pub fn start(ssh: &Ssh, address: &str) -> Result<()> {
-    ssh.run(address, "captain start", None).map(|_| ())
+/// Starts Captain on the server, and has the server start it again by itself after a restart. It goes on after
+/// this computer hangs up. A server that runs now and cannot start by itself later comes back with a warning.
+pub fn start(ssh: &Ssh, address: &str) -> Result<Option<String>> {
+    ssh.run(address, "captain start", None)?;
+    let again = ssh.run(address, "captain autostart on", None).and_then(|said| did(&said, crate::STARTS_AGAIN));
+    Ok(again.err().map(|why| format!("Captain runs on {address}, but will not start again by itself when the server restarts: {why}")))
 }
 
-/// Stops Captain on the server. Its agents' conversations are kept, and the next start continues them.
+/// Whether the server's program said it did what it was asked. One from before the command prints its help.
+fn did(said: &str, words: &str) -> Result<()> {
+    if said.trim_start().starts_with(words) { Ok(()) } else { Err("the captain program there is an older one. Put this one there with: captain host update <address>".into()) }
+}
+
+/// Stops Captain on the server, which then stays stopped after a restart too. Its agents' conversations are
+/// kept, and the next start continues them.
 pub fn stop(ssh: &Ssh, address: &str) -> Result<()> {
-    ssh.run(address, "captain stop", None).map(|_| ())
+    ssh.run(address, "captain autostart off >/dev/null 2>&1; captain stop", None).map(|_| ())
 }
 
 /// Whether Captain runs on the server, and what it says it is doing.
@@ -228,7 +239,9 @@ pub fn add(home: &Home, ssh: &Ssh, address: &str, own: Option<&Path>, renew: boo
     let (team, machine) = connect(ssh, &address, &mut say)?;
     say(Step::Connected { team: team.clone(), machine: machine.clone() });
     say(Step::Starting);
-    start(ssh, &address)?;
+    if let Some(warning) = start(ssh, &address)? {
+        say(Step::Warning(warning));
+    }
     let host = Host { address: address.clone(), team, machine };
     let mut config = home.config()?;
     config.hosts.retain(|h| h.address != address);
@@ -237,18 +250,31 @@ pub fn add(home: &Home, ssh: &Ssh, address: &str, own: Option<&Path>, renew: boo
     Ok(host)
 }
 
-/// Stops Captain on the server and forgets the server here. Says whether it was known. The machine stays on the
-/// team's Machines page until someone removes it there, and a host that cannot be reached is forgotten all the same.
-pub fn remove(home: &Home, ssh: &Ssh, address: &str) -> Result<bool> {
+/// What removing a host came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Removed {
+    /// The host was never added here.
+    Unknown,
+    /// Stopped, off the team's Machines page, and forgotten here.
+    Gone,
+    /// Forgotten here, and still on the team's Machines page, for this reason.
+    Kept(String),
+}
+
+/// Stops Captain on the server, has the server take its machine off the team, and forgets the server here.
+/// A host that cannot be reached, or that will not stop, is forgotten all the same, and its machine stays on the
+/// team's Machines page until someone removes it there.
+pub fn remove(home: &Home, ssh: &Ssh, address: &str) -> Result<Removed> {
     let mut config = home.config()?;
-    let before = config.hosts.len();
+    let Some(host) = config.hosts.iter().find(|h| h.address == address).cloned() else { return Ok(Removed::Unknown) };
+    // Only once it is stopped: a Captain that runs would go on with a team it no longer has.
+    let left = stop(ssh, address).and_then(|_| ssh.run(address, &format!("captain leave {}", quote(&host.team)), None)).and_then(|said| did(&said, crate::LEFT));
     config.hosts.retain(|h| h.address != address);
-    if config.hosts.len() == before {
-        return Ok(false);
-    }
-    let _ = stop(ssh, address);
     home.save_config(&config)?;
-    Ok(true)
+    Ok(match left {
+        Ok(()) => Removed::Gone,
+        Err(why) => Removed::Kept(why),
+    })
 }
 
 #[cfg(test)]

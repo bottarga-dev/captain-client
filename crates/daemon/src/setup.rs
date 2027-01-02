@@ -40,6 +40,16 @@ pub fn disconnect(home: &Home, team: &str) -> Result<()> {
     home.save_config(&config)
 }
 
+/// Takes this computer off a team: its machine leaves the team's Machines page, its issues go back, and the team
+/// is forgotten here. Stop the engine first. A machine that someone removed on the website already is only forgotten.
+pub fn leave(home: &Home, team: &str) -> Result<()> {
+    let Some(connection) = home.config()?.teams.iter().find(|t| t.team() == team).cloned() else { return Ok(()) };
+    match Client::new(connection).call("leave_team", json!({}), None) {
+        Ok(_) | Err(crate::api::Fault::Removed) => disconnect(home, team),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
 /// Chooses the one folder agents work in. Repos are fetched into it, and runs get their copies there.
 /// Work already under way stays where it is.
 pub fn set_folder(home: &Home, folder: &Path) -> Result<std::path::PathBuf> {

@@ -2,8 +2,8 @@
 
 use captain_daemon::engine::{self, Event, Notice, Status, Watcher};
 use captain_daemon::store::Home;
-use captain_daemon::hosts::{self, Ssh, Step};
-use captain_daemon::{Result, now, setup, summary, usage};
+use captain_daemon::hosts::{self, Removed, Ssh, Step};
+use captain_daemon::{Result, autostart, now, setup, summary, usage};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
@@ -18,6 +18,9 @@ const HELP: &str = "captain runs your agents on this computer.
   captain status                   Show what is running
   captain start                    Start working in the background, and go on after you log out
   captain stop                     Stop what captain start started. The next start continues
+  captain autostart on             Start captain again by itself after this computer restarts
+  captain autostart off            Leave it stopped after a restart
+  captain leave <team>             Take this computer off a team, and off its Machines page
 
 A server you reach over SSH can run agents too, as a machine of its own in your team:
 
@@ -27,7 +30,7 @@ A server you reach over SSH can run agents too, as a machine of its own in your 
   captain host stop <address>      Stop it. Its work continues at the next start
   captain host status <address>    Show what runs there
   captain host update <address>    Put this version of captain on the server and start it again
-  captain host remove <address>    Stop it and forget it here
+  captain host remove <address>    Stop it, take it off the team and forget it here
 ";
 
 fn main() {
@@ -47,11 +50,14 @@ fn main() {
         }
         ["start"] => start(),
         ["stop"] => stop(),
+        ["autostart", "on"] => autostart::Start::here().and_then(|start| autostart::on(&start)).map(|when| println!("{} {when}.", captain_daemon::STARTS_AGAIN)),
+        ["autostart", "off"] => autostart::Start::here().and_then(|start| autostart::off(&start)).map(|_| println!("Captain stays stopped after this computer restarts.")),
+        ["leave", team] => leave(team),
         ["host", "add", address] => add_host(address, false),
         ["host", "update", address] => add_host(address, true),
         ["host", "list"] => list_hosts(),
-        ["host", "start", address] => hosts::check_address(address).and_then(|a| hosts::start(&Ssh::find(), &a)).map(|_| println!("Captain is running on {address}.")),
-        ["host", "stop", address] => hosts::check_address(address).and_then(|a| hosts::stop(&Ssh::find(), &a)).map(|_| println!("Captain is stopped on {address}. The next start continues its work.")),
+        ["host", "start", address] => hosts::check_address(address).and_then(|a| hosts::start(&Ssh::find(), &a)).map(|warning| println!("{}", warning.unwrap_or_else(|| format!("Captain is running on {address}, and starts again by itself when the server restarts.")))),
+        ["host", "stop", address] => hosts::check_address(address).and_then(|a| hosts::stop(&Ssh::find(), &a)).map(|_| println!("Captain is stopped on {address}, and stays stopped when the server restarts. The next start continues its work.")),
         ["host", "status", address] => hosts::check_address(address).and_then(|a| hosts::status(&Ssh::find(), &a)).map(|(_, words)| println!("{words}")),
         ["host", "remove", address] => remove_host(address),
         ["folder", folder] => Home::open().and_then(|home| setup::set_folder(&home, Path::new(folder))).map(|folder| println!("Agents now work in {}. Repos are fetched into it when an issue needs them.", folder.display())),
@@ -134,8 +140,9 @@ fn add_host(address: &str, renew: bool) -> Result<()> {
         }
         Step::Connected { team, machine } => println!("Connected to {team} as {machine}."),
         Step::Starting => println!("Starting captain there."),
+        Step::Warning(warning) => println!("{warning}"),
     })?;
-    println!("{} now runs agents for {}, and goes on when this computer is off. It uses the Claude Code and GitHub sign-ins on that server.\nSee it with: captain host status {}", host.address, host.team, host.address);
+    println!("{} now runs agents for {}, and goes on when this computer is off and after the server restarts. It uses the Claude Code and GitHub sign-ins on that server.\nSee it with: captain host status {}", host.address, host.team, host.address);
     Ok(())
 }
 
@@ -157,12 +164,33 @@ fn list_hosts() -> Result<()> {
 }
 
 fn remove_host(address: &str) -> Result<()> {
-    if hosts::remove(&Home::open()?, &Ssh::find(), address)? {
-        println!("Stopped captain on {address} and forgot it here. To take it off the team, remove it on the Machines page.");
-        Ok(())
-    } else {
-        Err(format!("{address} was not added"))
+    match hosts::remove(&Home::open()?, &Ssh::find(), address)? {
+        Removed::Gone => println!("Stopped captain on {address}, took it off the team and forgot it here."),
+        Removed::Kept(why) => println!("Forgot {address} here. It is still on the team's Machines page, so remove it there: {why}"),
+        Removed::Unknown => return Err(format!("{address} was not added")),
     }
+    Ok(())
+}
+
+/// Takes this computer off a team, by the team's name.
+fn leave(name: &str) -> Result<()> {
+    let home = Home::open()?;
+    let Some(team) = home.config()?.teams.iter().find(|t| t.name == name).map(|t| t.team().to_string()) else {
+        return Err(format!("This computer is not connected to a team called {name}"));
+    };
+    if home.running() {
+        return Err("Captain runs here. Stop it first".into());
+    }
+    setup::leave(&home, &team)?;
+    // A server with no team left is no SSH host of one, and has nothing to start after a restart.
+    let mut config = home.config()?;
+    if config.teams.is_empty() {
+        config.ssh_host = None;
+        home.save_config(&config)?;
+        let _ = autostart::Start::here().and_then(|start| autostart::off(&start));
+    }
+    println!("{} {name}. Its machine is off the team's Machines page.", captain_daemon::LEFT);
+    Ok(())
 }
 
 /// The file that names the process of a `captain run` on this computer, while it runs.

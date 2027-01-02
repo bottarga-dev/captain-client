@@ -321,7 +321,7 @@ function sshHosts() {
         sub((h.machine ? h.machine + " in " + h.team + " \u00b7 " : "") + (h.state == null ? "Asking\u2026" : words[h.state] || h.state), words[h.state] || h.state == null ? "cut" : "wrap")),
       h.state === "running" ? btn("Stop", () => ask("host", { address: h.address, action: "stop" })) : h.state === "stopped" ? btn("Start", () => ask("host", { address: h.address, action: "start" })) : null,
       btn("Remove", () => ask("host", { address: h.address, action: "remove" })))),
-    look.hosts.length > 0 && sub("Removing a host stops Captain there and forgets it here. It stays on your team's Machines page until you remove it there.", "wrap"),
+    look.hosts.length > 0 && sub("A host that runs starts again by itself when the server restarts. Removing a host stops Captain there, takes it off your team's Machines page and forgets it here.", "wrap"),
     look.host_error && el("div", { class: "band bad wrap" }, look.host_error),
     adding ? el("div", { class: "code" },
         el("div", { class: "label cut" }, "Setting up " + adding.address),
