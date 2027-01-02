@@ -152,6 +152,9 @@ mod tests {
             std::fs::write(copy.join("a.txt"), text).unwrap();
             run(&copy, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-am", text]);
         };
+        // Work that was not even committed stays too, although the commit under it is on GitHub.
+        std::fs::write(copy.join("a.txt"), "not committed").unwrap();
+        assert!(!crate::git::clean_up(&place, &copy, "captain-local/GAL-1-abcdef", "GAL-1").unwrap());
         commit("b");
         run(&copy, &["push", "--quiet", "origin", "HEAD:refs/heads/captain/GAL-1"]);
         commit("c");
