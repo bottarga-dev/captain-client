@@ -440,3 +440,72 @@ test("an issue that waits for an answer frees its worker", { skip: !server && "s
     await new Promise((done) => { small.on("exit", done); small.kill("SIGTERM"); });
   }
 }, { timeout: 120_000 });
+
+test("a server reached over SSH is set up from this computer and joins the team as an SSH host", { skip: !server && "set CAPTAIN_SERVER to a checkout of the captain repo" }, async () => {
+  execFileSync("cargo", ["build", "-q", "-p", "captain-daemon"], { stdio: "inherit", cwd: here });
+  const ada = await signIn("remote");
+  const { slug } = (await ada.send("/api/teams", { name: "Fleet", issue_key: "FL" })).data;
+  // The server is a folder of its own on this computer: a stand-in for ssh runs each command with that folder as
+  // its home, and writes down which address it was asked for. The server has git and Claude Code, and no captain yet.
+  const mine = join(box, "my computer"), theirs = join(box, "server home"), ssh = join(box, "ssh"), asked = join(box, "ssh-asked.txt");
+  mkdirSync(mine);
+  mkdirSync(join(theirs, ".local/bin"), { recursive: true });
+  writeFileSync(join(theirs, ".local/bin/claude"), "#!/bin/sh\nexit 0\n");
+  chmodSync(join(theirs, ".local/bin/claude"), 0o755);
+  writeFileSync(ssh, `#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift\necho "$1" >> "${asked}"; shift\nHOME="${theirs}" CAPTAIN_HOME="${theirs}/.captain" exec sh -c "$1"\n`);
+  chmodSync(ssh, 0o755);
+  const local = { ...env, CAPTAIN_HOME: mine, CAPTAIN_SITE: SITE, CAPTAIN_SSH: ssh };
+  const host = (...args) => execFileSync(program, ["host", ...args], { env: local, encoding: "utf8" });
+  after(() => { try { host("stop", "ada@build"); } catch { /* it was stopped already */ } });
+
+  // An address that ssh would read as an option never reaches ssh.
+  assert.throws(() => execFileSync(program, ["host", "add", "-oProxyCommand=x"], { env: local, encoding: "utf8", stdio: "pipe" }), /not an SSH address/);
+  assert.equal(existsSync(asked), false);
+
+  const adding = spawn(program, ["host", "add", "ada@build"], { env: local, stdio: ["ignore", "pipe", "pipe"] });
+  let said = "";
+  for (const s of [adding.stdout, adding.stderr]) s.on("data", (d) => (said += d));
+  const ended = new Promise((done) => adding.on("exit", done));
+  // This computer passes on the code the server shows. A person confirms it on the website, as for any computer.
+  for (let i = 0; i < 300 && !/enter the code \S+\s/.test(said) && adding.exitCode === null; i++) await new Promise((r) => setTimeout(r, 100));
+  const [, code] = said.match(/enter the code ([A-Z]{4}-[A-Z]{4})/) ?? assert.fail(said);
+  assert.equal((await ada.send("/api/link", { code, team: slug })).status, 200);
+  assert.equal(await ended, 0, said);
+  assert.match(said, /Connected to Fleet as /);
+
+  // The program was copied to the server, the connection is the server's own, and this computer only remembers the address.
+  assert.ok(existsSync(join(theirs, ".captain/bin/captain")));
+  const remote = JSON.parse(readFileSync(join(theirs, ".captain/config.json"), "utf8"));
+  assert.deepEqual([remote.teams.map((t) => t.name), remote.ssh_host], [["Fleet"], "ada@build"]);
+  const kept = JSON.parse(readFileSync(join(mine, "config.json"), "utf8"));
+  assert.deepEqual([kept.teams ?? [], kept.hosts.map((h) => [h.address, h.team])], [[], [["ada@build", "Fleet"]]]);
+  assert.ok(readFileSync(asked, "utf8").split("\n").filter(Boolean).every((a) => a === "ada@build"));
+
+  // Captain runs there by itself, and the team sees an SSH host that is online.
+  const machine = async () => (await ada.call(slug, "get_team")).agents.find((a) => a.machine).machine;
+  const until = async (what, check) => {
+    for (let i = 0; i < 150; i++) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`Not reached: ${what}`);
+  };
+  await until("the server reports in", async () => (await machine()).online);
+  assert.deepEqual([(await machine()).kind, (await machine()).host], ["ssh", "ada@build"]);
+  assert.match(host("list"), /ada@build .* in Fleet {2}running/);
+  assert.doesNotMatch(host("status", "ada@build"), /not running/);
+
+  // Adding it again asks for no code: it is connected, and it runs.
+  assert.doesNotMatch(host("add", "ada@build"), /enter the code/);
+  assert.equal((await ada.call(slug, "get_team")).agents.filter((a) => a.machine).length, 1);
+
+  // Stopped from here, it says so to the team, and starts again from here.
+  host("stop", "ada@build");
+  assert.match(host("list"), /ada@build .* stopped/);
+  await until("the server is offline", async () => !(await machine()).online);
+  host("start", "ada@build");
+  await until("the server is back", async () => (await machine()).online);
+  assert.match(host("remove", "ada@build"), /forgot it here/);
+  assert.match(host("list"), /No SSH host yet/);
+  await until("the server is stopped", async () => !(await machine()).online);
+});
