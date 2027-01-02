@@ -1,17 +1,19 @@
 name: Mac app
-# Builds the Mac app. Started by hand only: GitHub's Mac machines are scarce, a run that never got one
-# counted as a failed check, and that held pull requests back. Pull requests are checked by the Tests
+# Builds the Mac app on our own Mac mini runners. Started by hand only: this repository is public, and
+# jobs on our own machines must not run for pull requests. Pull requests are checked by the Tests
 # workflow, whose "app" job compiles the app for a Mac on Linux.
 on:
   workflow_dispatch:
 permissions:
   contents: read
+# The runners take two jobs at a time, so one build of the app at once is enough.
 concurrency:
-  group: app-${{ github.ref }}
-  cancel-in-progress: true
+  group: mac-app
+  cancel-in-progress: false
 jobs:
   build:
-    runs-on: macos-latest
+    # All three labels: "self-hosted" alone can match other machines.
+    runs-on: [self-hosted, macOS, tartelet]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
