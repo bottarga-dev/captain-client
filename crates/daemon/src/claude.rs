@@ -2,6 +2,7 @@
 
 use crate::{Result, now};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -52,6 +53,18 @@ pub enum Ended {
     Stopped,
 }
 
+/// What Claude Code reports while a turn goes on. All of it comes from the lines of its `stream-json` output:
+/// the tools the agent calls and what they answered. Nothing is read from text meant for a person.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Report {
+    /// A few words such as "Editing main.rs".
+    Doing(String),
+    /// Captain accepted a question from the agent. The run waits for a person until the answer continues it.
+    Asked,
+    /// Captain accepted the agent's finished work.
+    HandedIn,
+}
+
 /// Lets another thread stop a run.
 #[derive(Clone, Default)]
 pub struct Stopper(Arc<AtomicBool>);
@@ -75,18 +88,29 @@ struct Story {
     category: String,
     limit_until: Option<i64>,
     limited: bool,
+    /// The conversation that was to go on is not there any more.
+    lost: bool,
+    /// Calls of Captain's tools that have no answer yet, by the name Claude Code gave the call.
+    calls: HashMap<String, String>,
 }
 
 impl Story {
-    /// Takes in one line, and gives back a few words for the display if it says what the agent is doing.
-    fn hear(&mut self, line: &Value) -> Option<String> {
+    /// Takes in one line, and gives back what it says about the state of the run, if anything.
+    fn hear(&mut self, line: &Value) -> Option<Report> {
         match line["type"].as_str()? {
             "assistant" => {
                 if let Some(category) = line["error"].as_str() {
                     self.category = category.into();
                 }
-                line["message"]["content"].as_array()?.iter().rev().find_map(|part| match part["type"].as_str()? {
-                    "tool_use" => Some(doing(part["name"].as_str()?, &part["input"])),
+                let parts = line["message"]["content"].as_array()?;
+                // Every call is remembered, also when one line holds several. Only the last one is shown.
+                for part in parts.iter().filter(|p| p["type"] == "tool_use") {
+                    if let (Some(tool), Some(id)) = (part["name"].as_str().and_then(|n| n.strip_prefix(CAPTAIN)), part["id"].as_str()) {
+                        self.calls.insert(id.into(), tool.into());
+                    }
+                }
+                parts.iter().rev().find_map(|part| match part["type"].as_str()? {
+                    "tool_use" => Some(Report::Doing(doing(part["name"].as_str()?, &part["input"]))),
                     "text" => {
                         self.text = part["text"].as_str()?.to_string();
                         None
@@ -94,10 +118,26 @@ impl Story {
                     _ => None,
                 })
             }
+            // The answers to the agent's tool calls. Only an accepted call changes the state of the run.
+            "user" => line["message"]["content"].as_array()?.iter().rev().find_map(|part| {
+                let tool = self.calls.remove(part["tool_use_id"].as_str().filter(|_| part["type"] == "tool_result")?)?;
+                match tool.as_str() {
+                    _ if part["is_error"] == true => None,
+                    "ask_human" => Some(Report::Asked),
+                    "finish_issue" => Some(Report::HandedIn),
+                    _ => None,
+                }
+            }),
             "system" if line["subtype"] == "api_retry" => {
                 self.category = line["error"].as_str().unwrap_or_default().into();
+                // Since 2.1.348 a retry can say when the limit ends.
+                if let Some(seconds) = line["usage_limit"]["resets_at"].as_i64() {
+                    self.limit_until = Some(seconds * 1000);
+                }
                 None
             }
+            // Sent because of CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: the run is blocked on a request only its host could answer.
+            "system" if line["subtype"] == "session_state_changed" && line["state"] == "requires_action" => Some(Report::Doing("Waiting for an approval".into())),
             "rate_limit_event" => {
                 let info = &line["rate_limit_info"];
                 self.limited = info["status"] == "rejected";
@@ -107,6 +147,7 @@ impl Story {
             "result" => {
                 self.finished = true;
                 self.error = line["is_error"] == true;
+                self.lost = line["startup_failure_reason"] == "resume_target_not_found";
                 if let Some(text) = line["result"].as_str() {
                     self.text = text.into();
                 }
@@ -120,20 +161,21 @@ impl Story {
         if self.finished && !self.error && clean_exit {
             return Ended::Finished(self.text);
         }
-        // Claude Code says this on its error output and nothing else. The same words in an agent's own answer mean nothing.
-        let lost = !self.finished && self.text.trim().is_empty() && last_error.contains("No conversation found");
         let why = [self.text, last_error].into_iter().find(|t| !t.trim().is_empty()).unwrap_or_else(|| "Claude Code stopped without saying why".into());
         let why: String = why.trim().chars().take(1000).collect();
         match self.category.as_str() {
-            _ if lost => Ended::Lost(why),
+            _ if self.lost => Ended::Lost(why),
             _ if self.limited => Ended::Limit { until: self.limit_until.filter(|t| *t > now()) },
             "rate_limit" => Ended::Limit { until: self.limit_until.filter(|t| *t > now()) },
-            "authentication_failed" | "billing_error" | "oauth_org_not_allowed" => Ended::Account(why),
+            "authentication_failed" | "billing_error" | "oauth_org_not_allowed" | "account_on_hold" | "cloud_credential_error" => Ended::Account(why),
             "server_error" | "overloaded" => Ended::Service(why),
             _ => Ended::Failed(why),
         }
     }
 }
+
+/// How Claude Code names the tools of the connection called `captain`.
+const CAPTAIN: &str = "mcp__captain__";
 
 /// A few words such as "Editing src/main.rs". Never the content, which stays on this computer.
 fn doing(tool: &str, input: &Value) -> String {
@@ -148,8 +190,9 @@ fn doing(tool: &str, input: &Value) -> String {
         "Grep" | "Glob" => "Searching the code".into(),
         "Bash" => input["description"].as_str().map_or("Running a command".into(), |d| d.chars().take(80).collect()),
         "WebSearch" | "WebFetch" => "Reading the web".into(),
+        "mcp__captain__ask_human" => "Asking a question".into(),
         "mcp__captain__finish_issue" => "Handing in the work".into(),
-        t if t.starts_with("mcp__captain__") => "Reporting to Captain".into(),
+        t if t.starts_with(CAPTAIN) => "Reporting to Captain".into(),
         t => format!("Using {}", t.chars().take(40).collect::<String>()),
     }
 }
@@ -166,7 +209,7 @@ pub fn find() -> String {
 }
 
 /// Runs one turn of the conversation and waits for it to end.
-pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Result<Ended> {
+pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(Report)) -> Result<Ended> {
     let connection = job.run_folder.join("captain-mcp.json");
     crate::store::write(
         &connection,
@@ -186,6 +229,8 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
         .current_dir(job.folder)
         // Set when Captain itself was started from inside Claude Code.
         .env_remove("CLAUDECODE")
+        // Asks Claude Code to say when a run is blocked on a request to its host. Older versions ignore it.
+        .env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -236,8 +281,8 @@ pub fn run(job: &Job, stopper: &Stopper, mut progress: impl FnMut(String)) -> Re
                     logged += line.len() + 1;
                     let _ = log.write_all(&line).and_then(|_| log.write_all(b"\n"));
                 }
-                if let Some(words) = serde_json::from_slice(&line).ok().and_then(|line| story.hear(&line)) {
-                    progress(words);
+                if let Some(report) = serde_json::from_slice(&line).ok().and_then(|line| story.hear(&line)) {
+                    progress(report);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -400,14 +445,13 @@ mod tests {
     #[test]
     fn a_conversation_that_is_gone_is_told_apart() {
         assert_eq!(story(&[], false), Ended::Failed("last words".into()));
-        let lost = "No conversation found with session ID: abc";
-        let mut gone = Story::default();
-        gone.hear(&json!({ "type": "system", "subtype": "init" }));
-        assert_eq!(gone.ending(false, lost.into()), Ended::Lost(lost.into()));
-        // An agent that only quotes the words has not lost anything.
-        let mut quoting = Story::default();
-        quoting.hear(&json!({ "type": "result", "is_error": true, "result": "It printed: No conversation found" }));
-        assert_eq!(quoting.ending(false, lost.into()), Ended::Failed("It printed: No conversation found".into()));
+        let words = "No conversation found with session ID: 3f0c1a52-1111-4222-8333-444455556666";
+        let gone: Value = serde_json::from_str(include_str!("reports/conversation-gone.jsonl")).unwrap();
+        let mut story = Story::default();
+        story.hear(&gone);
+        assert_eq!(story.ending(false, words.into()), Ended::Lost(words.into()));
+        // The words alone mean nothing, wherever they are printed.
+        assert_eq!(Story::default().ending(false, words.into()), Ended::Failed(words.into()));
     }
 
     fn story(lines: &[Value], clean: bool) -> Ended {
@@ -416,6 +460,72 @@ mod tests {
             story.hear(line);
         }
         story.ending(clean, "last words".into())
+    }
+
+    /// Lines recorded from Claude Code 2.1.358, with the fields this program never reads left out.
+    fn recorded(lines: &str) -> (Vec<Report>, Ended) {
+        let mut story = Story::default();
+        let reports = lines.lines().filter_map(|line| story.hear(&serde_json::from_str(line).unwrap())).collect();
+        (reports, story.ending(true, String::new()))
+    }
+
+    #[test]
+    fn a_turn_that_only_works_is_finished() {
+        let (reports, ended) = recorded(include_str!("reports/working.jsonl"));
+        assert_eq!((reports, ended), (vec![], Ended::Finished("ok".into())));
+    }
+
+    #[test]
+    fn a_question_that_captain_took_waits_for_a_person() {
+        let (reports, ended) = recorded(include_str!("reports/asked.jsonl"));
+        assert_eq!(reports, [Report::Doing("Using ToolSearch".into()), Report::Doing("Asking a question".into()), Report::Asked]);
+        assert!(matches!(ended, Ended::Finished(_)));
+        // A question that Captain refused leaves the run as it was.
+        let (reports, _) = recorded(include_str!("reports/ask-refused.jsonl"));
+        assert_eq!(reports, [Report::Doing("Using ToolSearch".into()), Report::Doing("Asking a question".into())]);
+    }
+
+    #[test]
+    fn a_question_asked_next_to_another_call_is_not_missed() {
+        let mut story = Story::default();
+        let calls = json!([{ "type": "tool_use", "id": "a", "name": "mcp__captain__ask_human", "input": {} }, { "type": "tool_use", "id": "b", "name": "Read", "input": { "file_path": "/x/readme.md" } }]);
+        assert_eq!(story.hear(&json!({ "type": "assistant", "message": { "content": calls } })), Some(Report::Doing("Reading readme.md".into())));
+        let answers = json!([{ "type": "tool_result", "tool_use_id": "a" }, { "type": "tool_result", "tool_use_id": "b" }]);
+        assert_eq!(story.hear(&json!({ "type": "user", "message": { "content": answers } })), Some(Report::Asked));
+    }
+
+    #[test]
+    fn work_that_captain_accepted_is_handed_in() {
+        let (reports, ended) = recorded(include_str!("reports/handed-in.jsonl"));
+        assert_eq!(reports, [Report::Doing("Using ToolSearch".into()), Report::Doing("Handing in the work".into()), Report::HandedIn]);
+        assert!(matches!(ended, Ended::Finished(_)));
+    }
+
+    #[test]
+    fn the_limit_is_reached() {
+        // The limit cannot be reached on purpose. These lines are the recorded ones with the status changed to what
+        // the documentation gives for a refused request, and a time that is still ahead.
+        let reset = now() / 1000 + 3600;
+        let lines = include_str!("reports/limit-reached.jsonl").replace("1798790400", &reset.to_string());
+        let mut story = Story::default();
+        let reports: Vec<Report> = lines.lines().filter_map(|line| story.hear(&serde_json::from_str(line).unwrap())).collect();
+        assert_eq!(reports, []);
+        assert_eq!(story.ending(false, String::new()), Ended::Limit { until: Some(reset * 1000) });
+    }
+
+    #[test]
+    fn a_retry_says_when_the_limit_ends() {
+        let reset = now() / 1000 + 600;
+        let retry = json!({ "type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 1000, "error_status": 429, "error": "rate_limit", "usage_limit": { "resets_at": reset, "rate_limit_type": "seven_day" } });
+        assert_eq!(story(&[retry], false), Ended::Limit { until: Some(reset * 1000) });
+    }
+
+    #[test]
+    fn a_run_blocked_on_its_host_says_so() {
+        let state = |state: &str| json!({ "type": "system", "subtype": "session_state_changed", "state": state });
+        assert_eq!(Story::default().hear(&state("requires_action")), Some(Report::Doing("Waiting for an approval".into())));
+        assert_eq!(Story::default().hear(&state("running")), None);
+        assert_eq!(Story::default().hear(&state("idle")), None);
     }
 
     #[test]
@@ -440,14 +550,16 @@ mod tests {
     #[test]
     fn not_signed_in_is_about_the_computer() {
         // As Claude Code 2.1.358 reports it: the reason is on the assistant line, and the result calls itself a success.
-        let said = json!({ "type": "assistant", "error": "authentication_failed", "message": { "content": [{ "type": "text", "text": "Authentication error" }] } });
-        let result = json!({ "type": "result", "subtype": "success", "is_error": true, "terminal_reason": "api_error", "result": "Authentication error" });
-        assert_eq!(story(&[said, result], false), Ended::Account("Authentication error".into()));
+        let mut story = Story::default();
+        for line in include_str!("reports/not-signed-in.jsonl").lines() {
+            story.hear(&serde_json::from_str(line).unwrap());
+        }
+        assert!(matches!(story.ending(false, String::new()), Ended::Account(why) if why.starts_with("Not logged in")));
     }
 
     #[test]
     fn the_display_says_what_is_happening_and_not_what_is_in_it() {
         let line = json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "hm" }, { "type": "tool_use", "name": "Edit", "input": { "file_path": "/a/b/main.rs", "new_string": "secret" } }] } });
-        assert_eq!(Story::default().hear(&line).as_deref(), Some("Editing main.rs"));
+        assert_eq!(Story::default().hear(&line), Some(Report::Doing("Editing main.rs".into())));
     }
 }

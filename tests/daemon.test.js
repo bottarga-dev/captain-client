@@ -95,6 +95,10 @@ test("the daemon works through issues", { skip: !server && "set CAPTAIN_SERVER t
 
   // A question ends the run, and the answer continues the same conversation.
   await until("the question arrives", async () => (await call("needs_me")).questions.length === 1);
+  // The computer shows the run as asking because Claude Code reported that Captain took the question.
+  const shown = () => JSON.parse(readFileSync(join(home, "status.json"), "utf8"));
+  await until("the run shows as asking", () => shown().waiting.some((r) => r.issue === `DR-${ask}` && r.asking));
+  assert.ok(shown().waiting.every((r) => r.asking === (r.issue === `DR-${ask}`)));
   // The copy of an issue under way refuses pushes that an agent must never make, whatever starts them.
   const [waiting] = readdirSync(join(folder, "work/acme-web")).filter((name) => name.startsWith(`DR-${ask}-`)).map((name) => join(folder, "work/acme-web", name));
   assert.equal(git("-C", waiting, "config", "core.hooksPath"), join(home, "guard/hooks"));
@@ -328,6 +332,21 @@ test("an agent program that only draws a screen works on an issue", { skip: !ser
     assert.equal(machine.tool, "Stand-in");
     // The check before a hand-in needs Claude Code. The issue says that it did not run.
     assert.ok((await call("get_issue", { issue })).activity.some((a) => a.body.startsWith("Captain does not run the repo's tests before this hand-in: Stand-in works on the issue")));
+
+    // Such a program reports nothing, so that it asked comes from Captain's record, never from its screen.
+    const until = async (what, check) => {
+      for (let i = 0; !(await check()); i++) {
+        if (i > 200) throw new Error(`Not reached: ${what}\n${said}`);
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    };
+    const ask = (await call("save_issue", { title: "Ask", status: "todo" })).number;
+    // The file is first written at the end of the daemon's first round.
+    const shown = join(screenHome, "status.json");
+    await until("the run shows as asking", () => existsSync(shown) && JSON.parse(readFileSync(shown, "utf8")).waiting.some((r) => r.issue === `SC-${ask}` && r.asking));
+    await call("answer_question", { question: (await call("needs_me")).questions[0].question, answer: "blue" });
+    await until("the answer is used", async () => (await call("get_issue", { issue: ask })).status === "in_review");
+    assert.equal(git("-C", bare, "show", `captain/SC-${ask}:work.txt`), "screen: blue");
   } finally {
     await new Promise((done) => { running.on("exit", done); running.kill("SIGTERM"); });
   }

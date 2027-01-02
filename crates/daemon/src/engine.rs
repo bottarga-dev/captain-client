@@ -1,7 +1,7 @@
 //! The loop that keeps the workers busy. One thread decides everything, runs report back to it.
 
 use crate::api::{Client, Fault};
-use crate::claude::{self, Ended, Job, Stopper};
+use crate::claude::{self, Ended, Job, Report, Stopper};
 use crate::store::{Agent, Config, Connection, Home, Run};
 use crate::usage::{self, Usage};
 use crate::{Result, check, git, hooks, merge, now, release, repos, rules, uuid};
@@ -89,7 +89,8 @@ pub enum Notice {
 pub enum Event {
     /// There may be work in this team.
     Wake(String),
-    Doing { session: String, words: String },
+    /// What Claude Code reports about a run in progress.
+    Said { session: String, report: Report },
     Ended { session: String, how: Ended },
     Merged { team: String, issue: String, outcome: merge::Outcome },
     Released { team: String, work: Value, outcome: std::result::Result<(), String> },
@@ -137,6 +138,10 @@ struct Active {
     stopper: Stopper,
     doing: String,
     since: i64,
+    /// Claude Code reported that Captain accepted the finished work.
+    handed_in: bool,
+    /// The program is not Claude Code and reports nothing, so only Captain's record says whether it asked or handed in.
+    silent: bool,
 }
 
 struct Engine {
@@ -309,9 +314,18 @@ impl Engine {
                     team.due = team.due.min(Instant::now() + SETTLE);
                 }
             }
-            Event::Doing { session, words } => {
-                if let Some(active) = self.active.get_mut(&session) {
-                    active.doing = words;
+            Event::Said { session, report } => {
+                let Some(active) = self.active.get_mut(&session) else { return true };
+                match report {
+                    Report::Doing(words) => active.doing = words,
+                    Report::HandedIn => active.handed_in = true,
+                    Report::Asked => {
+                        active.doing = "Waiting for an answer".into();
+                        if let Some(run) = self.runs.iter_mut().find(|r| r.session == session) {
+                            run.asking = true;
+                            self.save();
+                        }
+                    }
                 }
             }
             Event::Ended { session, how } => self.ended(&session, how),
@@ -504,9 +518,10 @@ impl Engine {
                 self.drop_run(&run.session);
                 continue;
             };
-            // Captain knows whether the question is still open. A waiting run holds no worker, here or there.
+            // While a run has a process, Claude Code's reports say whether it asked: Captain's answer here can be older than
+            // the report. After that, Captain knows whether the question is still open. A waiting run holds no worker, here or there.
             let asking = theirs["state"] == "awaiting_input";
-            if run.asking != asking && let Some(ours) = self.runs.iter_mut().find(|r| r.session == run.session) {
+            if !self.active.contains_key(&run.session) && run.asking != asking && let Some(ours) = self.runs.iter_mut().find(|r| r.session == run.session) {
                 ours.asking = asking;
                 changed = true;
             }
@@ -825,7 +840,7 @@ impl Engine {
         let (url, team_id) = (self.teams[i].connection.url.clone(), side.team.clone());
         let Ok(run_folder) = self.home.run_folder(&id) else { return };
         let stopper = Stopper::default();
-        self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: doing.into(), since: now() });
+        self.active.insert(id.clone(), Active { stopper: stopper.clone(), doing: doing.into(), since: now(), handed_in: false, silent: false });
         self.sides.insert(id.clone(), side);
         let events = self.events.clone();
         let (program, use_api_key) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key);
@@ -847,8 +862,8 @@ impl Engine {
                 first_on_path: Some(&bin),
                 settings: None,
             };
-            let how = claude::run(&job, &stopper, |words| {
-                let _ = events.send(Event::Doing { session: id.clone(), words });
+            let how = claude::run(&job, &stopper, |report| {
+                let _ = events.send(Event::Said { session: id.clone(), report });
             });
             let _ = events.send(Event::Ended { session: id, how: how.unwrap_or_else(Ended::Account) });
         });
@@ -1032,17 +1047,18 @@ impl Engine {
         };
         // Saved before the agent starts, so that a Captain which dies now knows at its next start that a turn was under way.
         self.runs[at].started = true;
+        // A new turn: whatever it asked before has been answered or no longer matters.
         self.runs[at].asking = false;
         self.runs[at].running = true;
         self.runs[at].interrupted = false;
         self.save();
         let stopper = Stopper::default();
-        self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now() });
         let events = self.events.clone();
         let (program, use_api_key, limit) = (self.config.claude.clone().unwrap_or_else(claude::find), self.config.use_api_key, self.limit);
         let bin = self.tools.bin.clone();
         // Issues go to the other agent program if one is set. Captains, the reviewer and releases stay with Claude Code.
         let agent = self.other(&run).cloned();
+        self.active.insert(session.into(), Active { stopper: stopper.clone(), doing: "Starting".into(), since: now(), handed_in: false, silent: agent.is_some() });
         std::thread::spawn(move || {
             let job = Job {
                 program: &program,
@@ -1059,11 +1075,11 @@ impl Engine {
                 first_on_path: Some(&bin),
                 settings: Some(&settings),
             };
-            let tell = |words| {
-                let _ = events.send(Event::Doing { session: run.session.clone(), words });
+            let tell = |report| {
+                let _ = events.send(Event::Said { session: run.session.clone(), report });
             };
             let how = match &agent {
-                Some(agent) => crate::screen::run(&job, agent, &stopper, tell),
+                Some(agent) => crate::screen::run(&job, agent, &stopper, |words| tell(Report::Doing(words))),
                 None => claude::run(&job, &stopper, tell),
             };
             // Not starting at all is about this computer, not about the issue.
@@ -1074,7 +1090,7 @@ impl Engine {
 
     /// A turn is over. Captain knows whether the agent finished, asked something or just stopped.
     fn ended(&mut self, session: &str, how: Ended) {
-        self.active.remove(session);
+        let (handed_in, silent) = self.active.remove(session).map_or((false, false), |a| (a.handed_in, a.silent));
         self.all_due();
         if let Some(side) = self.sides.remove(session) {
             return self.side_ended(session, side, how);
@@ -1096,8 +1112,10 @@ impl Engine {
             // Leave the run as it is. The next report decides.
             Err(Fault::Unreachable(_)) => return,
             Err(_) => {
-                let handed_over = client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|i| i["status"] == "in_review" || !i["handover"].is_null());
-                if handed_over && matches!(how, Ended::Finished(_)) {
+                // The claim is over. Claude Code reported whether that is because Captain accepted the work. For a program
+                // that reports nothing, Captain is asked.
+                let handed_in = handed_in || silent && client.call("get_issue", json!({ "issue": issue }), None).is_ok_and(|i| i["status"] == "in_review" || !i["handover"].is_null());
+                if handed_in && matches!(how, Ended::Finished(_)) {
                     self.said.insert(("handed", issue.clone()));
                     self.watcher.notice(Notice::HandedOver { issue, title });
                 } else if let Some(why) = self.home.run_folder(session).ok().and_then(|folder| std::fs::read_to_string(check::gave_up_file(&folder)).ok()) {
@@ -1110,10 +1128,19 @@ impl Engine {
         if state == "awaiting_input" {
             // The conversation, the copy of the repo and what was answered so far stay in the run. Its worker is free
             // from here on, and the answer brings the run back ahead of new issues.
-            self.runs[at].asking = true;
-            self.save();
-            self.said.insert(("question", issue.clone()));
-            return self.watcher.notice(Notice::Question { issue, title });
+            // The person is told only of a question this turn was reported to ask,
+            // or, for a program that reports nothing, of the one Captain has on record.
+            if run.asking || silent {
+                self.runs[at].asking = true;
+                self.save();
+                self.said.insert(("question", issue.clone()));
+                self.watcher.notice(Notice::Question { issue, title });
+            }
+            return;
+        }
+        if run.asking {
+            // Already answered, or the turn failed after it asked. Either way the run no longer waits for a person.
+            self.runs[at].asking = false;
         }
         let give_back = |note: String, failed: bool| {
             let _ = client.call("release_issue", json!({ "session": session, "note": note, "failed": failed }), None);

@@ -11,7 +11,8 @@ const conversation = after(resumed ? "--resume" : "--session-id");
 const { url, headers } = JSON.parse(readFileSync(after("--mcp-config"), "utf8")).mcpServers.captain;
 const memory = join(process.env.CAPTAIN_HOME, `conversation-${conversation}`);
 if (resumed !== existsSync(memory)) {
-  // As Claude Code says it: one line, and nothing on the output.
+  // As Claude Code 2.1.358 reports it, with the same words for a person on the error output.
+  console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, session_id: conversation, errors: [`No conversation found with session ID: ${conversation}`], ...(resumed && { startup_failure_reason: "resume_target_not_found" }) }));
   console.error(`No conversation found with session ID: ${conversation}`);
   process.exit(1);
 }
@@ -19,10 +20,19 @@ appendFileSync(memory, prompt + "\n");
 if (process.env.ANTHROPIC_API_KEY) throw new Error("The API key must not reach the agent");
 
 const say = (line) => console.log(JSON.stringify(line));
+// Each call and its answer are reported the way Claude Code 2.1.358 does it. The daemon learns from these lines, and
+// from nothing else, that a question was asked or the work handed in.
+let calls = 0;
 const tool = async (name, input) => {
+  const id = `toolu_${++calls}`;
+  say({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: `mcp__captain__${name}`, input }] }, parent_tool_use_id: null });
   const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input } }) });
   const { result } = await r.json();
-  if (result.isError) throw new Error(result.content[0].text);
+  if (result.isError) {
+    say({ type: "user", message: { role: "user", content: [{ type: "tool_result", content: result.content[0].text, is_error: true, tool_use_id: id }] }, parent_tool_use_id: null });
+    throw new Error(result.content[0].text);
+  }
+  say({ type: "user", message: { role: "user", content: [{ tool_use_id: id, type: "tool_result", content: result.content }] }, parent_tool_use_id: null });
   return JSON.parse(result.content[0].text);
 };
 const end = (text) => { say({ type: "result", subtype: "success", is_error: false, result: text }); process.exit(0); };

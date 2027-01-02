@@ -25,7 +25,13 @@ for await (const chunk of process.stdin) {
   // The task is shown back, as a real program does. It talks about usage limits, which must not be taken for one.
   process.stdout.write(`\r\n${task[1].replace(/\n/g, "\r\n")}\r\n\r\nworking (esc to interrupt)\r\n`);
   const title = /Title: (.*)/.exec(task[1])[1], branch = /captain\/[A-Z]+-\d+/.exec(task[1])[0];
-  writeFileSync("work.txt", `screen: ${title}`);
+  const answer = /The answer: (.*)/.exec(task[1])?.[1];
+  if (title === "Ask" && !answer) {
+    await tool("ask_human", { question: "Which colour?" });
+    process.stdout.write("\x1b[2J\x1b[HAsked.\r\nready> ");
+    continue;
+  }
+  writeFileSync("work.txt", `screen: ${answer ?? title}`);
   execSync(`git add -A && git -c user.name=t -c user.email=t@t commit -qm work && git push -q origin HEAD:refs/heads/${branch}`);
   await tool("finish_issue", { summary: "Done on a screen" });
   process.stdout.write("\x1b[2J\x1b[HDone.\r\nready> ");

@@ -20,6 +20,28 @@ To fetch and push, the daemon uses this computer's own GitHub sign-in. It tries 
 
  Agents push to a branch named `captain/<issue>`. A copy is removed once everything in it is on GitHub. Runs use the Claude subscription you are signed in to with `claude`, not an API key from your environment.
 
+### How the daemon knows what an agent is doing
+
+The daemon never reads what Claude Code prints for a person. It starts Claude Code with `--output-format stream-json` and takes a run's state only from those reports and from the way the program ends:
+
+| What Claude Code reports | What you see |
+| --- | --- |
+| An `assistant` line with a tool call | The run is working, with a few words such as "Editing main.rs" |
+| A `user` line with the accepted answer to the `ask_human` tool | The run waits for you: "has a question for you" |
+| A `user` line with the accepted answer to the `finish_issue` tool | The work is handed in: "is ready for review" |
+| A `rate_limit_event` with the status `rejected`, or the error `rate_limit` on an `assistant` or `api_retry` line | The subscription limit is reached, and the daemon waits until the time the report gives |
+| The errors `authentication_failed`, `billing_error`, `oauth_org_not_allowed`, `account_on_hold`, `cloud_credential_error` | Claude Code cannot work on this computer |
+| The errors `server_error`, `overloaded` | Claude has a problem right now |
+| A `result` line without `is_error`, and exit status 0 | The turn is finished |
+| A `result` line with the `startup_failure_reason` `resume_target_not_found` | The conversation is gone, so the issue is given back without counting as a failed try |
+| `session_state_changed` with the state `requires_action` | The run waits for an approval |
+
+A tool call that Captain refused changes nothing. The tests in `crates/daemon/src/claude.rs` read reports recorded from Claude Code 2.1.358, kept in `crates/daemon/src/reports`.
+
+The daemon needs Claude Code 2.1.259 or newer, the first version with `--permission-prompts none`. Reports that came later, such as the time a limit ends on a retry (2.1.348), are used when they are there. A version that does not report `startup_failure_reason` for a lost conversation has the issue given back as a failed try.
+
+This is about Claude Code. Another agent program that reports nothing is watched as "Other agent programs" below describes.
+
 ### Force pushes, the default branch and merges
 
 Agents are told never to push to the default branch, never to force push and never to merge. Three things stand behind that, because a script an agent writes can do any of them without anyone reading the command.
@@ -80,6 +102,7 @@ In the Mac app this is two numbers under Settings, On this computer. "Sessions a
 - The credential for Captain's tools is in the program's environment as `CAPTAIN_TOKEN`, to send as a bearer token. It is never put in an argument, where other programs on the computer could read it.
 - A turn is over when the screen shows one of the `ready` words, none of the `busy` words, and has not changed for `quiet` seconds. `limit`, `sign_in` and `asks` end the turn the way the same trouble does with Claude Code. Words the program only shows back from the issue do not count.
 - `resume` holds the arguments for a later turn of the same issue. Leave it out and every turn starts anew and is told the whole issue again.
+- Whether the agent asked a question or handed the issue in is never read from the screen. Captain's own record of the issue says so once the turn is over.
 - What is on the screen stays on this computer, in the run's `screen.log`. Captain hears only "Starting" and "Working".
 
 The example above ran an issue to the end with Codex 0.180.0 on a Mac, on 1 January 2027: Codex changed a file, committed, pushed and called `finish_issue`. Each setting is there because the run stopped without it:

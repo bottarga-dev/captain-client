@@ -1,0 +1,5 @@
+{"type": "system", "subtype": "init", "claude_code_version": "2.1.358", "permissionMode": "auto", "mcp_servers": [], "apiKeySource": "none"}
+{"type": "assistant", "message": {"role": "assistant", "model": "claude-fable-5-2", "stop_reason": null, "content": [{"type": "text", "text": "ok"}]}, "parent_tool_use_id": null}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1798790400, "rateLimitType": "seven_day", "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled", "isUsingOverage": false, "unifiedWindows": {"seven_day": {"utilization": 0.62, "resetsAt": 1798790400, "status": "allowed"}, "seven_day_overage_included": {"utilization": 0.72, "resetsAt": 1798790400, "status": "allowed"}}}}
+{"type": "system", "subtype": "post_turn_summary", "status_category": "review_ready", "status_detail": "ok", "needs_action": ""}
+{"type": "result", "subtype": "success", "is_error": false, "terminal_reason": "completed", "stop_reason": "end_turn", "permission_denials": [], "api_error_status": null, "num_turns": 1, "result": "ok"}
