@@ -41,6 +41,19 @@ pub struct Captain {
     pub sign_in_error: Mutex<Option<String>>,
     /// A dialog of ours is open.
     pub busy: AtomicBool,
+    /// The servers reached over SSH, as far as the window has asked about them.
+    pub hosts: Mutex<Hosts>,
+}
+
+/// What the window shows about SSH hosts beyond their names, which are in the daemon's settings.
+#[derive(Debug, Clone, Default)]
+pub struct Hosts {
+    /// A host that is being set up: its address, what is happening, and the code to confirm on the website once there is one.
+    pub adding: Option<(String, String, Option<String>)>,
+    /// Why the last thing asked of a host did not work.
+    pub error: Option<String>,
+    /// Whether Captain runs on each host, by address: "running", "stopped", or why it could not be asked.
+    pub states: std::collections::HashMap<String, String>,
 }
 
 impl Captain {
@@ -145,6 +158,7 @@ fn main() {
         sign_in: Mutex::new(None),
         sign_in_error: Mutex::new(None),
         busy: AtomicBool::new(false),
+        hosts: Mutex::new(Hosts::default()),
     };
 
     let app = tauri::Builder::default()
@@ -161,6 +175,10 @@ fn main() {
             commands::disconnect,
             commands::choose_folder,
             commands::remove_repo,
+            commands::set_sessions,
+            commands::add_host,
+            commands::host,
+            commands::check_hosts,
             commands::pause,
             commands::retry,
             commands::notify,

@@ -3,10 +3,11 @@
 use crate::{Captain, tray};
 use captain_daemon::engine::{Event, Status};
 use captain_daemon::summary::{self, Kind, Mood};
+use captain_daemon::hosts::{self, Ssh, Step};
 use captain_daemon::{claude, now, setup, store};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
@@ -25,6 +26,24 @@ pub struct Team {
 pub struct Repo {
     name: String,
     folder: String,
+}
+
+/// A server reached over SSH that runs Captain as a machine of its own.
+#[derive(Serialize)]
+pub struct HostLook {
+    address: String,
+    team: String,
+    machine: String,
+    /// "running", "stopped", why it could not be asked, or nothing while that is not known yet.
+    state: Option<String>,
+}
+
+/// A host that is being set up.
+#[derive(Serialize)]
+pub struct Adding {
+    address: String,
+    words: String,
+    code: Option<String>,
 }
 
 /// Everything the window shows.
@@ -52,6 +71,16 @@ pub struct Look {
     at_login: bool,
     /// Claude Code was found on this computer.
     claude: bool,
+    /// How many issues the person lets this computer work on at once. 0 means as many as the team allows.
+    sessions: usize,
+    /// The other agent program: its name, whether it is on this computer, and how many sessions go to it.
+    /// No number means all of them.
+    agent: String,
+    agent_found: bool,
+    agent_sessions: Option<usize>,
+    hosts: Vec<HostLook>,
+    host_adding: Option<Adding>,
+    host_error: Option<String>,
     trouble: Option<String>,
     version: &'static str,
     now: i64,
@@ -72,6 +101,10 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
     // Each lock is taken and let go in a statement of its own. Two locks of one mutex inside the literal below
     // would wait on each other for ever, and this runs on the main thread.
     let sign_in = captain.sign_in.lock().unwrap().clone();
+    let known = captain.hosts.lock().unwrap().clone();
+    // Codex is offered when the person has described no program of their own.
+    let described = config.agent.as_ref().is_some_and(|a| !a.program.is_empty());
+    let agent = config.agent.clone().filter(|_| described).unwrap_or_else(store::Agent::codex);
     Ok(Look {
         mood,
         words,
@@ -89,6 +122,13 @@ fn see(app: &AppHandle, captain: &Captain) -> Answer<Look> {
         notification_problem: crate::notify::failure(),
         at_login: app.autolaunch().is_enabled().unwrap_or(false),
         claude: found_claude(config.claude.as_deref()),
+        sessions: config.sessions,
+        agent_found: found_claude(Some(agent.program.as_str())),
+        agent: if agent.name.is_empty() { agent.program } else { agent.name },
+        agent_sessions: if described { config.agent_sessions } else { Some(0) },
+        hosts: config.hosts.iter().map(|h| HostLook { address: h.address.clone(), team: h.team.clone(), machine: h.machine.clone(), state: known.states.get(&h.address).cloned() }).collect(),
+        host_adding: known.adding.map(|(address, words, code)| Adding { address, words, code }),
+        host_error: known.error,
         trouble: captain.trouble.lock().unwrap().clone(),
         version: env!("CARGO_PKG_VERSION"),
         now: now(),
@@ -203,6 +243,108 @@ pub fn choose_folder(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
 pub fn remove_repo(app: AppHandle, captain: State<Captain>, name: String) -> Answer<Look> {
     setup::remove_repo(&captain.home, &name)?;
     captain.tell(Event::Reload);
+    see(&app, &captain)
+}
+
+/// Sets how many issues this computer works on at once, and how many of those go to the other agent program.
+#[tauri::command]
+pub fn set_sessions(app: AppHandle, captain: State<Captain>, sessions: Option<usize>, agent_sessions: Option<usize>) -> Answer<Look> {
+    if let Some(sessions) = sessions {
+        setup::set_sessions(&captain.home, sessions)?;
+    }
+    if let Some(agent_sessions) = agent_sessions {
+        setup::set_agent_sessions(&captain.home, agent_sessions)?;
+    }
+    captain.tell(Event::Reload);
+    see(&app, &captain)
+}
+
+/// Asks one host whether Captain runs there, and notes the answer for the window.
+fn ask_host(captain: &Captain, address: &str) {
+    let state = match hosts::status(&Ssh::find(), address) {
+        Ok((true, _)) => "running".to_string(),
+        Ok((false, _)) => "stopped".to_string(),
+        Err(why) => why,
+    };
+    captain.hosts.lock().unwrap().states.insert(address.to_string(), state);
+}
+
+/// Sets a server up over SSH: puts the captain program there, connects it to a team and starts it. It takes
+/// a while, so it goes on beside the window, which is told at each step. The code to confirm opens in the browser.
+#[tauri::command(async)]
+pub fn add_host(app: AppHandle, captain: State<Captain>, address: String) -> Answer<Look> {
+    let address = hosts::check_address(&address)?;
+    {
+        let mut known = captain.hosts.lock().unwrap();
+        if known.adding.is_some() {
+            return Err("Another host is being set up. Wait for it to finish".into());
+        }
+        known.adding = Some((address.clone(), format!("Looking at {address}"), None));
+        known.error = None;
+    }
+    let working = app.clone();
+    std::thread::spawn(move || {
+        let app = working;
+        let captain = app.state::<Captain>();
+        let tell = |words: String, code: Option<String>| {
+            captain.hosts.lock().unwrap().adding = Some((address.clone(), words, code));
+            let _ = app.emit("hosts", ());
+        };
+        let done = hosts::add(&captain.home, &Ssh::find(), &address, hosts::own_program().as_deref(), false, |step| match step {
+            Step::Checking => {}
+            Step::Installing => tell("Putting the captain program on it. If it has to be built there, this takes a few minutes".into(), None),
+            Step::Code { code, page, .. } => {
+                let _ = app.opener().open_url(&page, None::<&str>);
+                tell("Confirm this code in your browser and pick the team".into(), Some(code));
+            }
+            Step::Connected { team, machine } => tell(format!("Connected to {team} as {machine}"), None),
+            Step::Starting => tell("Starting Captain there".into(), None),
+        });
+        if done.is_ok() {
+            ask_host(&captain, &address);
+        }
+        let mut known = captain.hosts.lock().unwrap();
+        known.adding = None;
+        known.error = done.err();
+        drop(known);
+        let _ = app.emit("hosts", ());
+    });
+    see(&app, &captain)
+}
+
+/// Starts or stops Captain on a host, or stops it and forgets the host here.
+#[tauri::command(async)]
+pub fn host(app: AppHandle, captain: State<Captain>, address: String, action: String) -> Answer<Look> {
+    // Only a host the person added is ever asked anything.
+    if !captain.home.config()?.hosts.iter().any(|h| h.address == address) {
+        return Err("That host was not added".into());
+    }
+    let ssh = Ssh::find();
+    let done = match action.as_str() {
+        "start" => hosts::start(&ssh, &address),
+        "stop" => hosts::stop(&ssh, &address),
+        "remove" => hosts::remove(&captain.home, &ssh, &address).map(|_| ()),
+        _ => Err("Nothing to do".into()),
+    };
+    if action == "remove" {
+        captain.hosts.lock().unwrap().states.remove(&address);
+    } else {
+        ask_host(&captain, &address);
+    }
+    captain.hosts.lock().unwrap().error = done.err();
+    see(&app, &captain)
+}
+
+/// Asks every host whether Captain runs there. The window asks when the person opens Settings.
+#[tauri::command(async)]
+pub fn check_hosts(app: AppHandle, captain: State<Captain>) -> Answer<Look> {
+    let known = captain.home.config()?.hosts;
+    std::thread::scope(|scope| {
+        for host in &known {
+            let captain = &captain;
+            scope.spawn(move || ask_host(captain, &host.address));
+        }
+    });
     see(&app, &captain)
 }
 

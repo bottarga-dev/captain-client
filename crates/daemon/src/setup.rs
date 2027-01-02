@@ -55,6 +55,25 @@ pub fn set_folder(home: &Home, folder: &Path) -> Result<std::path::PathBuf> {
     Ok(folder)
 }
 
+/// Sets how many issues this computer works on at once. 0 means as many as the team allows it.
+pub fn set_sessions(home: &Home, sessions: usize) -> Result<()> {
+    let mut config = home.config()?;
+    config.sessions = sessions;
+    home.save_config(&config)
+}
+
+/// Sets how many sessions go to the other agent program: none leaves every issue with Claude Code, and the
+/// program's description stays in the config for later. Codex is described here if no program is yet.
+/// Runs under way keep the program they started with.
+pub fn set_agent_sessions(home: &Home, sessions: usize) -> Result<()> {
+    let mut config = home.config()?;
+    if sessions > 0 && !config.agent.as_ref().is_some_and(|a| !a.program.is_empty()) {
+        config.agent = Some(crate::store::Agent::codex());
+    }
+    config.agent_sessions = Some(sessions);
+    home.save_config(&config)
+}
+
 /// The person's own git checkouts that agents could reach from the working folder: the checkout the folder itself
 /// is in, then the checkouts directly inside it, by name. Captain's own `repos` and `work` folders are not looked at.
 /// Agents work anywhere inside the folder, so the window warns about these. Nothing is read but folder names.
@@ -164,6 +183,32 @@ pub fn finish_sign_in(home: &Home, sign_in: &SignIn) -> Result<Option<(Connectio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_person_sets_the_sessions_and_how_many_go_to_another_program() {
+        let home = Home::at(std::env::temp_dir().join(format!("captain-sessions-{}", crate::uuid()))).unwrap();
+        // Nothing chosen: as many as the team allows, all with Claude Code.
+        let config = home.config().unwrap();
+        assert_eq!((config.at_once(3), config.other()), (3, None));
+        // The person's number never goes over the team's.
+        set_sessions(&home, 2).unwrap();
+        assert_eq!((home.config().unwrap().at_once(3), home.config().unwrap().at_once(1)), (2, 1));
+        // The first session for another program describes Codex, since none was described.
+        set_agent_sessions(&home, 1).unwrap();
+        let config = home.config().unwrap();
+        assert_eq!((config.other().map(|a| a.name.as_str()), config.agent_sessions), (Some("Codex"), Some(1)));
+        // None for it leaves every issue with Claude Code, and keeps the description for later.
+        set_agent_sessions(&home, 0).unwrap();
+        let config = home.config().unwrap();
+        assert!(config.other().is_none() && config.agent.is_some());
+        // A program the person described themselves is kept as it is.
+        let mut config = home.config().unwrap();
+        config.agent = Some(crate::store::Agent { name: "Mine".into(), program: "mine".into(), ..Default::default() });
+        home.save_config(&config).unwrap();
+        set_agent_sessions(&home, 2).unwrap();
+        assert_eq!(home.config().unwrap().other().map(|a| a.name.as_str()), Some("Mine"));
+        let _ = std::fs::remove_dir_all(home.file("config.json").parent().unwrap());
+    }
 
     #[test]
     fn a_folder_names_the_checkouts_agents_could_reach() {

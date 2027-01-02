@@ -102,14 +102,15 @@ impl Story {
                 if let Some(category) = line["error"].as_str() {
                     self.category = category.into();
                 }
-                line["message"]["content"].as_array()?.iter().rev().find_map(|part| match part["type"].as_str()? {
-                    "tool_use" => {
-                        let name = part["name"].as_str()?;
-                        if let (Some(tool), Some(id)) = (name.strip_prefix(CAPTAIN), part["id"].as_str()) {
-                            self.calls.insert(id.into(), tool.into());
-                        }
-                        Some(Report::Doing(doing(name, &part["input"])))
+                let parts = line["message"]["content"].as_array()?;
+                // Every call is remembered, also when one line holds several. Only the last one is shown.
+                for part in parts.iter().filter(|p| p["type"] == "tool_use") {
+                    if let (Some(tool), Some(id)) = (part["name"].as_str().and_then(|n| n.strip_prefix(CAPTAIN)), part["id"].as_str()) {
+                        self.calls.insert(id.into(), tool.into());
                     }
+                }
+                parts.iter().rev().find_map(|part| match part["type"].as_str()? {
+                    "tool_use" => Some(Report::Doing(doing(part["name"].as_str()?, &part["input"]))),
                     "text" => {
                         self.text = part["text"].as_str()?.to_string();
                         None
@@ -482,6 +483,15 @@ mod tests {
         // A question that Captain refused leaves the run as it was.
         let (reports, _) = recorded(include_str!("reports/ask-refused.jsonl"));
         assert_eq!(reports, [Report::Doing("Using ToolSearch".into()), Report::Doing("Asking a question".into())]);
+    }
+
+    #[test]
+    fn a_question_asked_next_to_another_call_is_not_missed() {
+        let mut story = Story::default();
+        let calls = json!([{ "type": "tool_use", "id": "a", "name": "mcp__captain__ask_human", "input": {} }, { "type": "tool_use", "id": "b", "name": "Read", "input": { "file_path": "/x/readme.md" } }]);
+        assert_eq!(story.hear(&json!({ "type": "assistant", "message": { "content": calls } })), Some(Report::Doing("Reading readme.md".into())));
+        let answers = json!([{ "type": "tool_result", "tool_use_id": "a" }, { "type": "tool_result", "tool_use_id": "b" }]);
+        assert_eq!(story.hear(&json!({ "type": "user", "message": { "content": answers } })), Some(Report::Asked));
     }
 
     #[test]

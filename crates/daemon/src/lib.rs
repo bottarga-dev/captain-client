@@ -7,6 +7,7 @@ pub mod claude;
 pub mod engine;
 pub mod git;
 pub mod hooks;
+pub mod hosts;
 pub mod merge;
 pub mod release;
 pub mod repos;
@@ -20,6 +21,9 @@ pub mod store;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = std::result::Result<T, String>;
+
+/// How `captain status` starts when nothing runs. A computer that asks a server over SSH tells by it.
+pub const NOT_RUNNING: &str = "Captain is not running on this computer";
 
 /// Milliseconds since 1970.
 pub fn now() -> i64 {

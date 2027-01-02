@@ -75,3 +75,7 @@ input[type=text], input[type=password] { font: inherit; color: var(--ink); backg
 .switch[aria-checked=true] .knob::after { transform: translateX(16px); background: var(--onpri); }
 @media (prefers-reduced-motion: reduce) { .switch .knob, .switch .knob::after { transition: none; } }
 .folder { width: 18px; height: 18px; color: var(--sub); flex: none; }
+
+.step { width: 28px; height: 28px; border-radius: 6px; border: 1px solid var(--line); flex: none; font-size: 16px; line-height: 1; }
+.step:disabled { opacity: 0.35; }
+.count { min-width: 22px; text-align: center; font-variant-numeric: tabular-nums; flex: none; }
