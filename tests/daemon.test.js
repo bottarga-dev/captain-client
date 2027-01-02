@@ -452,8 +452,17 @@ test("a server reached over SSH is set up from this computer and joins the team 
   mkdirSync(join(theirs, ".local/bin"), { recursive: true });
   writeFileSync(join(theirs, ".local/bin/claude"), "#!/bin/sh\nexit 0\n");
   chmodSync(join(theirs, ".local/bin/claude"), 0o755);
-  writeFileSync(ssh, `#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift\necho "$1" >> "${asked}"; shift\nHOME="${theirs}" CAPTAIN_HOME="${theirs}/.captain" exec sh -c "$1"\n`);
+  // A server named ada@gone cannot be reached.
+  writeFileSync(ssh, `#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift\necho "$1" >> "${asked}"\nif [ "$1" = "ada@gone" ]; then echo "ssh: connect to host gone: Operation timed out" >&2; exit 255; fi; shift\nHOME="${theirs}" CAPTAIN_HOME="${theirs}/.captain" exec sh -c "$1"\n`);
   chmodSync(ssh, 0o755);
+  // What starts programs after a restart is the server's own too: stand-ins for systemd and cron write down what
+  // they were asked, so that nothing reaches the ones of this computer. A Mac is only ever given a file.
+  const system = join(box, "system-asked.txt");
+  for (const name of ["systemctl", "loginctl", "crontab"]) {
+    writeFileSync(join(theirs, ".local/bin", name), `#!/bin/sh\necho "${name} $*" >> "${system}"\n`);
+    chmodSync(join(theirs, ".local/bin", name), 0o755);
+  }
+  const again = join(theirs, process.platform === "darwin" ? "Library/LaunchAgents/dev.bottarga.captain.plist" : ".config/systemd/user/captain.service");
   const local = { ...env, CAPTAIN_HOME: mine, CAPTAIN_SITE: SITE, CAPTAIN_SSH: ssh };
   const host = (...args) => execFileSync(program, ["host", ...args], { env: local, encoding: "utf8" });
   after(() => { try { host("stop", "ada@build"); } catch { /* it was stopped already */ } });
@@ -480,6 +489,12 @@ test("a server reached over SSH is set up from this computer and joins the team 
   const kept = JSON.parse(readFileSync(join(mine, "config.json"), "utf8"));
   assert.deepEqual([kept.teams ?? [], kept.hosts.map((h) => [h.address, h.team])], [[], [["ada@build", "Fleet"]]]);
   assert.ok(readFileSync(asked, "utf8").split("\n").filter(Boolean).every((a) => a === "ada@build"));
+  // The server starts Captain again by itself after a restart, with its own program and its own folder.
+  assert.match(said, /goes on when this computer is off and after the server restarts/);
+  assert.doesNotMatch(said, /will not start again/);
+  const starts = readFileSync(again, "utf8");
+  assert.ok(starts.includes(join(theirs, ".captain/bin/captain")) && starts.includes("start") && starts.includes(join(theirs, ".captain")), starts);
+  if (process.platform !== "darwin") assert.match(readFileSync(system, "utf8"), /systemctl --user enable captain\.service\nloginctl enable-linger\n/);
 
   // Captain runs there by itself, and the team sees an SSH host that is online.
   const machine = async () => (await ada.call(slug, "get_team")).agents.find((a) => a.machine).machine;
@@ -499,13 +514,27 @@ test("a server reached over SSH is set up from this computer and joins the team 
   assert.doesNotMatch(host("add", "ada@build"), /enter the code/);
   assert.equal((await ada.call(slug, "get_team")).agents.filter((a) => a.machine).length, 1);
 
-  // Stopped from here, it says so to the team, and starts again from here.
+  // Stopped from here, it says so to the team and stays stopped after a restart, and starts again from here.
   host("stop", "ada@build");
   assert.match(host("list"), /ada@build .* stopped/);
+  assert.equal(existsSync(again), false);
   await until("the server is offline", async () => !(await machine()).online);
-  host("start", "ada@build");
+  assert.match(host("start", "ada@build"), /starts again by itself/);
+  assert.equal(existsSync(again), true);
   await until("the server is back", async () => (await machine()).online);
-  assert.match(host("remove", "ada@build"), /forgot it here/);
+
+  // A host that cannot be reached is forgotten here, and the person is told its machine is still on the team.
+  const known = JSON.parse(readFileSync(join(mine, "config.json"), "utf8"));
+  writeFileSync(join(mine, "config.json"), JSON.stringify({ ...known, hosts: [...known.hosts, { address: "ada@gone", team: "Fleet", machine: "gone" }] }));
+  assert.match(host("remove", "ada@gone"), /Forgot ada@gone here\. It is still on the team's Machines page, so remove it there: Cannot reach ada@gone over SSH/);
+  assert.equal((await ada.call(slug, "get_team")).agents.filter((a) => a.machine && !a.revoked).length, 1);
+
+  // Removed from here, it stops, leaves the team's Machines page, forgets the team, and no longer starts by itself.
+  assert.match(host("remove", "ada@build"), /took it off the team and forgot it here/);
   assert.match(host("list"), /No SSH host yet/);
-  await until("the server is stopped", async () => !(await machine()).online);
+  assert.equal((await ada.call(slug, "get_team")).agents.filter((a) => a.machine && !a.revoked).length, 0);
+  const left = JSON.parse(readFileSync(join(theirs, ".captain/config.json"), "utf8"));
+  assert.deepEqual([left.teams, left.ssh_host], [[], undefined]);
+  assert.equal(existsSync(again), false);
+  assert.throws(() => execFileSync(program, ["host", "remove", "ada@build"], { env: local, encoding: "utf8", stdio: "pipe" }), /was not added/);
 });

@@ -2,6 +2,7 @@
 //! one in its own copy of the repo, and tells Captain how it went.
 
 pub mod api;
+pub mod autostart;
 pub mod check;
 pub mod claude;
 pub mod engine;
@@ -24,6 +25,11 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// How `captain status` starts when nothing runs. A computer that asks a server over SSH tells by it.
 pub const NOT_RUNNING: &str = "Captain is not running on this computer";
+
+/// How `captain autostart on` and `captain leave` start when they did it. A computer that asks a server over SSH
+/// tells by them: a program from before these commands prints its help and says all is well.
+pub const STARTS_AGAIN: &str = "Captain starts again by itself";
+pub const LEFT: &str = "This computer left";
 
 /// Milliseconds since 1970.
 pub fn now() -> i64 {

@@ -3,7 +3,7 @@
 use crate::{Captain, tray};
 use captain_daemon::engine::{Event, Status};
 use captain_daemon::summary::{self, Kind, Mood};
-use captain_daemon::hosts::{self, Ssh, Step};
+use captain_daemon::hosts::{self, Removed, Ssh, Step};
 use captain_daemon::{claude, now, setup, store};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -290,6 +290,7 @@ pub fn add_host(app: AppHandle, captain: State<Captain>, address: String) -> Ans
             captain.hosts.lock().unwrap().adding = Some((address.clone(), words, code));
             let _ = app.emit("hosts", ());
         };
+        let mut warning = None;
         let done = hosts::add(&captain.home, &Ssh::find(), &address, hosts::own_program().as_deref(), false, |step| match step {
             Step::Checking => {}
             Step::Installing => tell("Putting the captain program on it. If it has to be built there, this takes a few minutes".into(), None),
@@ -299,20 +300,21 @@ pub fn add_host(app: AppHandle, captain: State<Captain>, address: String) -> Ans
             }
             Step::Connected { team, machine } => tell(format!("Connected to {team} as {machine}"), None),
             Step::Starting => tell("Starting Captain there".into(), None),
+            Step::Warning(words) => warning = Some(words),
         });
         if done.is_ok() {
             ask_host(&captain, &address);
         }
         let mut known = captain.hosts.lock().unwrap();
         known.adding = None;
-        known.error = done.err();
+        known.error = done.err().or(warning);
         drop(known);
         let _ = app.emit("hosts", ());
     });
     see(&app, &captain)
 }
 
-/// Starts or stops Captain on a host, or stops it and forgets the host here.
+/// Starts or stops Captain on a host, or stops it, takes it off the team and forgets the host here.
 #[tauri::command(async)]
 pub fn host(app: AppHandle, captain: State<Captain>, address: String, action: String) -> Answer<Look> {
     // Only a host the person added is ever asked anything.
@@ -321,9 +323,13 @@ pub fn host(app: AppHandle, captain: State<Captain>, address: String, action: St
     }
     let ssh = Ssh::find();
     let done = match action.as_str() {
-        "start" => hosts::start(&ssh, &address),
+        // A host that runs and will not start by itself later says so where an error would stand.
+        "start" => hosts::start(&ssh, &address).and_then(|warning| warning.map_or(Ok(()), Err)),
         "stop" => hosts::stop(&ssh, &address),
-        "remove" => hosts::remove(&captain.home, &ssh, &address).map(|_| ()),
+        "remove" => hosts::remove(&captain.home, &ssh, &address).and_then(|removed| match removed {
+            Removed::Kept(why) => Err(format!("{address} is forgotten here. It is still on your team's Machines page, so remove it there: {why}")),
+            _ => Ok(()),
+        }),
         _ => Err("Nothing to do".into()),
     };
     if action == "remove" {
