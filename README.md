@@ -103,6 +103,22 @@ At the next start, before it takes new work, the daemon:
 
 If a run cannot go on, the issue is given back with a note that says why: Claude Code no longer has the conversation, the copy cannot be made again, or the computer stopped three times in a row in the middle of the same issue.
 
+### A server over SSH
+
+A server you reach over SSH can run agents too, and you never log in to it by hand. On your own computer:
+
+```
+captain host add you@server
+```
+
+This looks at the server, puts the `captain` program in `~/.captain/bin` there, shows the code to confirm at captain.bottarga.dev/link, and starts it. In the Mac app the same is under Settings, SSH hosts. The server is then a machine of its own in your team, marked as an SSH host on the Machines page with the address you gave. It has its own connection to Captain, uses the Claude Code and GitHub sign-ins on the server, and goes on working when your computer is off or asleep. Your computer holds only the address.
+
+- `captain host list` shows your hosts and whether each runs. `captain host start`, `stop` and `status <address>` do what they say, and `captain host update <address>` puts this version of the program there and starts it again. `captain host remove <address>` stops it and forgets it here; take it off the team on the Machines page.
+- The address is what you give `ssh`: `user@server`, or a name from `~/.ssh/config`, which is also where a port or a jump host goes. Captain calls `ssh` with your own keys and never asks for a password, so `ssh you@server` must work in a terminal without one. A server `ssh` has not seen before is refused until you have connected to it once by hand.
+- The server needs `git` with a GitHub sign-in that can fetch and push the team's repos, and Claude Code, signed in. Captain checks for both before it changes anything.
+- A server of the same kind as your computer (say, both Macs with Apple chips) gets a copy of your `captain` program. Any other has it built there with `cargo install`, which needs Rust on the server and takes a few minutes. The Mac app always builds it there.
+- On the server itself, `captain start` and `captain stop` are what the host commands run: `start` runs `captain run` in the background, with its output in `~/.captain/run.log`, and `stop` ends it as Ctrl+C would. Nothing starts it again after the server restarts; run `captain host start` then.
+
 ### Captains and the reviewer
 
 On the Machines page you can allow captain and reviewer runs on your computer. A captain is a short run that orders one column of a board. The reviewer reads a finished pull request in its own copy of the repo, at the commit it is asked about, and approves it or sends it back.

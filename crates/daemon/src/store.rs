@@ -32,6 +32,25 @@ pub struct Config {
     /// How many of those sessions go to the other agent program; the rest stay with Claude Code. Empty means all of them.
     #[serde(default)]
     pub agent_sessions: Option<usize>,
+    /// Servers this person reaches over SSH and runs Captain on. Each is a machine of its own in the team.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<Host>,
+    /// Set on a server that was set up over SSH from another computer: the address its owner reaches it at.
+    /// The team then sees this machine as an SSH host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+}
+
+/// A server that was set up from this computer, over SSH.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Host {
+    /// What `ssh` is given: `user@server`, or a name from the person's SSH settings.
+    pub address: String,
+    /// The team it joined, and what it is called there.
+    #[serde(default)]
+    pub team: String,
+    #[serde(default)]
+    pub machine: String,
 }
 
 /// An agent program with no output a program can read. Captain starts it in a terminal and tells from the
@@ -228,6 +247,10 @@ impl Home {
     /// Only one daemon may work from this folder. The lock ends with the process, also after a crash.
     pub fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
+    }
+    /// Whether a Captain works from this folder right now: `captain run`, or the app.
+    pub fn running(&self) -> bool {
+        self.lock().is_err()
     }
     pub fn lock(&self) -> Result<File> {
         let file = File::create(self.0.join("lock")).map_err(|e| e.to_string())?;

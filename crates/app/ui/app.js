@@ -10,7 +10,7 @@ let look = null;
 let page = "home";
 let error = "";
 let busy = false;
-const draft = { address: "", token: "" };
+const draft = { address: "", token: "", host: "" };
 
 const NOTICES = [
   ["question", "An agent has a question", "It waits until you answer"],
@@ -305,6 +305,32 @@ function agents() {
   ];
 }
 
+// Servers reached over SSH that run Captain as machines of their own. This computer sets them up, starts and stops them.
+function sshHosts() {
+  const adding = look.host_adding;
+  const words = { running: "Running", stopped: "Stopped" };
+  const input = el("input", { type: "text", value: draft.host, placeholder: "user@server", spellcheck: "false", autocapitalize: "off", "aria-label": "SSH address of the server", on: { input: (e) => (draft.host = e.target.value) } });
+  const add = () => {
+    const address = input.value.trim();
+    if (!address) { error = "Fill in the server's SSH address, such as user@server"; return draw(); }
+    ask("add_host", { address }).then(() => { if (!error) draft.host = ""; draw(); });
+  };
+  return sec(el("div", null, el("div", { class: "name" }, "SSH hosts"), sub("A server you reach over SSH can run agents too, as a machine of its own in your team. It uses the Claude Code and GitHub sign-ins on that server, and works on when this computer is off.", "wrap")),
+    look.hosts.map((h) => el("div", { class: "row" },
+      el("div", { class: "grow" }, el("div", { class: "label cut" }, h.address),
+        sub((h.machine ? h.machine + " in " + h.team + " \u00b7 " : "") + (h.state == null ? "Asking\u2026" : words[h.state] || h.state), words[h.state] || h.state == null ? "cut" : "wrap")),
+      h.state === "running" ? btn("Stop", () => ask("host", { address: h.address, action: "stop" })) : h.state === "stopped" ? btn("Start", () => ask("host", { address: h.address, action: "start" })) : null,
+      btn("Remove", () => ask("host", { address: h.address, action: "remove" })))),
+    look.hosts.length > 0 && sub("Removing a host stops Captain there and forgets it here. It stays on your team's Machines page until you remove it there.", "wrap"),
+    look.host_error && el("div", { class: "band bad wrap" }, look.host_error),
+    adding ? el("div", { class: "code" },
+        el("div", { class: "label cut" }, "Setting up " + adding.address),
+        sub(adding.words + (adding.code ? "" : "\u2026"), "wrap"),
+        adding.code && el("div", { style: { alignSelf: "center", fontSize: "20px", letterSpacing: "0.12em" } }, adding.code))
+      : el("div", { class: "row" }, el("div", { class: "grow" }, input), btn("Add", add, "", "plus")),
+    !adding && sub("It needs git and Claude Code on the server, each signed in, and a key that lets ssh in without a password.", "wrap"));
+}
+
 // Whether the Mac lets Captain's notifications through, which only the person can change, in System Settings.
 function allowance() {
   const state = look.notifications, off = state === "refused";
@@ -338,6 +364,7 @@ function settings() {
       sec(el("div", { class: "name" }, "On this computer"),
         toggle("Open Captain when I log in", "Agents are ready as soon as the computer is", look.at_login, () => ask("at_login", { on: !look.at_login })),
         agents()),
+      sshHosts(),
       sec(el("div", { class: "name" }, "Teams"),
         look.teams.map((t) => el("div", { class: "row" },
           el("div", { class: "grow" }, el("div", { class: "label cut" }, t.name), sub(t.site.replace(/^https?:\/\//, ""))),
@@ -359,7 +386,11 @@ function draw() {
   if (focused) app.querySelector(`input[type=${focused}]`)?.focus();
 }
 
-function go(to) { page = to; error = ""; draw(); }
+function go(to) {
+  page = to; error = ""; draw();
+  // Asking a server takes a moment, so it is done when the person looks, and never on a timer.
+  if (to === "settings" && look && look.hosts.length) invoke("check_hosts").then((answer) => { look = answer; draw(); }).catch(() => {});
+}
 function retry() { invoke("retry"); setTimeout(refresh, 600); }
 function pause(paused) { invoke("pause", { paused }); look.status.paused = paused; draw(); setTimeout(refresh, 400); }
 function open(team, page) { if (team) invoke("open", { team: team.id, page }).catch((why) => { error = String(why); draw(); }); }
@@ -367,6 +398,7 @@ function open(team, page) { if (team) invoke("open", { team: team.id, page }).ca
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") invoke("hide"); });
 listen("status", refresh);
 listen("shown", refresh);
+listen("hosts", refresh);
 setInterval(() => { if (look && !busy && document.activeElement?.tagName !== "INPUT") draw(); }, 30000);
 refresh();
 

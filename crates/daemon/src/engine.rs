@@ -419,6 +419,8 @@ impl Engine {
             // What stops work comes first. An unprotected branch stops nothing, so it is said when nothing else is.
             "problem": if self.paused { Some("Paused at the computer".to_string()) } else { self.problem.clone().or_else(|| self.refused()).or_else(|| self.unprotected(Some(team)).first().map(|line| line.chars().take(450).collect())) },
             "paused_until": self.paused_until,
+            // A server that its owner set up over SSH says so, and where they reach it.
+            "kind": if self.config.ssh_host.is_some() { "ssh" } else { "computer" }, "host": self.config.ssh_host,
         })
     }
 
